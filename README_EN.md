@@ -1,330 +1,291 @@
 <div align="center">
 
-<img src="docs/assets/banner.svg" alt="RosePanel Bot Banner" width="100%" />
+<img src="docs/assets/banner-en.webp" alt="RosePanel Bot Banner" width="100%" />
 
-<br />
+**Zero-group anti-spam Telegram PM bot where you chat, view stickers, and send photos right inside a 0.2s personal panel.**  
+Responsive dual-column layout across phones, foldables, iPad, and desktop — hosted free on Cloudflare Workers.
 
-[![Release](https://img.shields.io/github/v/release/mango0114/rose-panel-bot?color=A32952&label=Release&style=flat-square)](https://github.com/mango0114/rose-panel-bot/releases)
-[![Stars](https://img.shields.io/github/stars/mango0114/rose-panel-bot?color=E56B92&style=flat-square)](https://github.com/mango0114/rose-panel-bot/stargazers)
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-%40Rose202__bot-C93B6B?logo=telegram&logoColor=white&style=flat-square)](https://t.me/Rose202_bot)
-[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white&style=flat-square)](https://workers.cloudflare.com/)
-[![Telegram Mini App](https://img.shields.io/badge/Telegram-Mini%20App-26A5E4?logo=telegram&logoColor=white&style=flat-square)](https://core.telegram.org/bots/webapps)
-[![License: MIT](https://img.shields.io/badge/License-MIT-A32952?style=flat-square)](LICENSE)
+✨ **[v2.5.0](CHANGELOG.md) Custom Random Wallpapers · Komari Billing & 12-Slot Ping Heatmap · Blocked Logs · Zero-Premium Bio Guide**
 
-<p>
-  <a href="README.md">🇨🇳 简体中文</a> ·
-  <b>🇺🇸 English</b> ·
-  <a href="docs/SETUP_GUIDE.md">🐣 5-Min Guide (ZH)</a> ·
-  <a href="AGENTS.md">🤖 AI Auto-Deploy</a> ·
-  <a href="CHANGELOG.md">📋 Changelog</a> ·
-  <a href="https://t.me/Rose202_bot">💬 Live Demo</a> ·
-  <a href="#-support--sponsors">🧧 Sponsors</a>
-</p>
+[![Latest Release](https://img.shields.io/github/v/release/mango0114/rose-panel-bot?label=Release&logo=github&logoColor=white&labelColor=2E3136&color=A32952)](https://github.com/mango0114/rose-panel-bot/releases/latest)
+[![Stars](https://img.shields.io/github/stars/mango0114/rose-panel-bot?label=Stars&logo=github&logoColor=white&labelColor=2E3136&color=E56B92)](https://github.com/mango0114/rose-panel-bot/stargazers)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-%40Rose202__bot-C93B6B?logo=telegram&logoColor=white&labelColor=2E3136)](https://t.me/Rose202_bot)
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-D96B27?logo=cloudflare&logoColor=white&labelColor=2E3136)](https://workers.cloudflare.com/)
+[![Telegram Mini App](https://img.shields.io/badge/Telegram-Mini%20App-2C82A9?logo=telegram&logoColor=white&labelColor=2E3136)](https://core.telegram.org/bots/webapps)
+[![License: MIT](https://img.shields.io/badge/License-MIT-525D73?labelColor=2E3136)](LICENSE)
 
 <p>
-  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/mango0114/rose-panel-bot">
-    <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" />
-  </a>
+  <a href="#sponsor"><img src="https://img.shields.io/badge/Support%20RosePanel-Free%20%26%20Open%20Source-B0436E?style=for-the-badge&logo=githubsponsors&logoColor=white&labelColor=2E3136" alt="Support RosePanel" /></a>
+  <a href="https://afdian.com/a/rose99"><img src="https://img.shields.io/badge/Afdian-Sponsor%20Creator-6759A8?style=for-the-badge&logo=buymeacoffee&logoColor=white&labelColor=2E3136" alt="Sponsor on Afdian" /></a>
 </p>
 
-<sub><b>Anti-Spam Telegram PM Bot where you chat & send photos right inside the panel</b> — In-Panel Text/Photo Replies & Recall · 4-Layer Shield + 4 Verification Modes (incl. animated sticker quizzes) · Custom Auto-Reply & Keyword Rules · Includes a <b>0.2-Second Personal Panel</b> (Modular Multi-Protocol Probe / Site Bookmarks) on Cloudflare Workers Free Tier</sub>
+[🇨🇳 简体中文](README.md) · [🇭🇰 繁體中文](README_ZH_TW.md) · **🇺🇸 English**
+
+[Quick Deploy](#deploy) · [Beginner Guide (ZH)](docs/SETUP_GUIDE.md) · [Live Demo](https://t.me/Rose202_bot) · [Upgrade](#upgrade) · [Changelog](CHANGELOG.md) · [FAQ](#faq) · ❤️ [**Sponsors**](#sponsor)
 
 </div>
 
-> **🔒 Zero Data Collection Promise**: This project **collects zero user data and never relays traffic through the author or any third-party server**. Your Bot Token, settings, sites, and visitor archive live 100% inside **your own Cloudflare Workers & KV** (aside from Telegram Bot API, external requests only occur when enabled for read-only CAS lookups, Cloudflare Turnstile verification, and admin-only GitHub release checks in Settings).
-
-> **🤖 AI-Guided Modular Setup** (works with Antigravity / Claude Code / Codex / Cursor via [AGENTS.md](AGENTS.md)):
-> ```text
-> Read AGENTS.md in this repo, ask me which modules I want (or if I prefer a lightweight install), and guide me through deploying RosePanel Bot.
-> ```
+> [!TIP]
+> **Always click `Fork` at the top right before importing into Cloudflare Workers**: only Fork-based deployments support 1-click in-panel Fork sync updates inside **⚙️ Settings → Updates** (100% KV / D1 data preserved).
 
 ---
 
-## ✨ Why RosePanel in 5 Seconds
+## <img src="docs/assets/stickers/tulip.webp" width="22" height="22" align="absmiddle" /> What It Does
 
-| Signature Feature | At a Glance |
+| Feature | At a Glance |
 | :--- | :--- |
-| **💬 Direct In-Panel Chat & Photos** | Open **`💬 聊过` (Chat)** for 60 bubbles — type, send photos from your phone album & recall in 1 tap, silently mirrored to Forum Topics |
-| **🎭 Custom Animated Sticker Quizzes** | Send `/add` + any TG sticker to build a visual quiz in 3s; **auto-switches & reshuffles on error** + honeypot + CAS blacklist |
-| **🎨 0.2s Panel + Pixel Day/Night Slider** | Original **224×84 pixel bubble-lens slider** (circular View Transition dark reveal) + `/set` animated emblems + private avatar proxy |
-| **📡 Plug-and-Play Modularity** | Optional **Komari / Nezha (v1·v0) / NodeGet / JSON** server probe & Public/Private sites — unused modules stay completely hidden |
-| **🔒 Zero Relay + 1-Click Fork Sync** | Runs on your own Cloudflare Workers free tier with zero tracking; in-app release alert & 1-click Fork sync with 100% KV preserved |
+| **🛡️ 5-Layer Anti-Spam + 5 Modes** | CAS blacklist, text de-obfuscation, Curve Drag / Sticker Quiz / Emoji / Quiz / Turnstile, probation review, edit guard & blocked logs |
+| **💬 Zero-Group PM & In-Panel Chat** | Push DMs straight to `ADMIN_IDS` or `/bind` a Forum Topic group; reply with photos & recall inside the panel (+400% faster on D1) |
+| **🎵 Forward-to-Playlist & Turntable** | Forward Telegram audio to auto-build your playlist; ≤20MB streams in-panel, >20MB lossless auto-routes to Bot DM |
+| **📡 Multi-Protocol Server Probe** | Komari (with billing, 12-slot ping heatmap & packet loss), Nezha v1/v0, NodeGet & generic JSON with optional offline/load alerts |
+| **🌐 Public & Private Sites** | Personal links card with server-isolated owner-only private bookmarks, QR share posters, `src_` attribution & monthly visits |
+| **🎨 Dual-Column, Wallpapers & 5 Themes** | Adapts from phones to foldables, iPad & desktop; built-in EN / 中文 toggle, `/setbg` random wallpapers, stepless daylight slider & optional pixel pets |
+| **🌸 Group Check-in & Badges (Optional)** | Off by default with zero overhead; toggle on for `/checkin` streaks, 7 tiers, 8 SVG enamel badges & leaderboard |
 
 ---
 
-## 🎬 Live Motion Showcase (3 Real-App Clips)
+## <img src="docs/assets/stickers/mail.webp" width="24" height="24" align="absmiddle" /> Live Demos
 
-### 1 · Direct In-Panel Chat & Phone Album Photo Replies
+### 1 · In-Panel Direct Chat & Photo Sending
 
 <div align="center">
-  <img src="docs/assets/demo-chat.webp" alt="Direct in-panel chat, album photo upload, and Forum Topic sync" width="94%" />
+  <img src="docs/assets/demo-chat.webp" alt="In-panel direct visitor chat, photo uploads, and Forum Topic sync" width="94%" />
 </div>
 
-- Tap **`💬 聊过` (Chat)** on any visitor card to view the last 60 two-way message bubbles, **type text or pick any photo from your phone album (JPG / PNG / WebP / GIF, up to 10 MB) and send directly**, with **1-tap two-way recall**;
-- Every reply silently mirrors to the visitor's Forum Topic so both surfaces stay seamlessly in sync, while photos & links auto-archive by sender (`Visitor` / `Me`).
+- Open **💬 聊过** on any visitor card to read conversation bubbles, **send text or photos (JPG / PNG / WebP / GIF, ≤10 MB), view static/animated/video stickers, and 1-tap recall**; Cloudflare D1 boosts sync speed by 400%+ with unlimited pagination and full-history search.
+- **Zero-group out of the box**: set `ADMIN_IDS` for Bot DM push & quote-reply, or send `/bind` in a private Forum Topic supergroup for isolated topics with `/del` recall and bidirectional Emoji reactions.
 
-### 2 · First-Time Stranger `/start` Sticker Quiz (Auto-Switch on Wrong Tap)
+### 2 · First-Contact `/start` Sticker Verification
 
 <div align="center">
-  <img src="docs/assets/demo-verify.webp" alt="Stranger /start animated sticker verification, wrong-answer quiz switch, and auto-reply" width="94%" />
+  <img src="docs/assets/demo-verify.webp" alt="First-contact /start sticker quiz verification, reshuffle on wrong answer, and auto-reply" width="94%" />
 </div>
 
-- Strangers tapping **Start** (`/start`) immediately receive a human challenge: send `/add` in PM to turn your favorite **static or animated Telegram stickers** into fun visual quizzes in 3 seconds;
-- **Reshuffle on error**: with multiple quizzes in your bank, a wrong tap immediately switches to a new sticker challenge (single-quiz banks re-randomize option order) with a bottom script-trap decoy; once passed, messages flow freely for 30 days with optional **auto-reply & keyword rules**.
+- Saving your welcome message automatically syncs to Telegram's pre-Start description box; send `/add` (or browse sticker packs in-panel) to turn any static/animated sticker into a visual quiz.
+- Wrong answers immediately reshuffle (protected by atomic step locks + honeypot cooldown), and verified visitors get 1–3650 days of direct PM access with busy/offline auto-reply and up to 50 keyword rules.
 
-### 3 · 0.2-Second Personal Panel & 224×84 Pixel Day/Night Bubble Slider
+### 3 · 0.2-Second Personal Panel & Stepless Day/Night Slider
 
 <div align="center">
-  <img src="docs/assets/demo-panel.webp" alt="Photo archive, live multi-protocol probe refresh, private sites, and 224x84 pixel Day/Night slider" width="94%" />
+  <img src="docs/assets/demo-panel.webp" alt="RosePanel personal card, in-panel vinyl turntable, stepless day/night slider, and server probe" width="94%" />
 </div>
 
-- Filter exchanged photos by sender; inspect live **Komari / Nezha (v1 / v0) / NodeGet / Generic JSON** server metrics and switch between **Public & 🔒 Private (Admin Only)** site bookmarks;
-- **New 224×84 Pixel Day/Night Bubble Slider**: scrub the living pixel cottage & rose bunny inside the crystal magnifier to toggle **Light / Follow Telegram / Dark Rose-Obsidian** with a full-screen circular View Transition ripple.
+- **5 low-saturation porcelain themes** (`Rose Porcelain`, `Sea-Salt Blue`, `Celadon Bamboo`, `Dusk Lavender`, `Ink Mono`) with a frosted-glass bottom dock, draggable pixel bunny daylight slider, `/set` animated sticker emblems, 12 built-in status stickers, and 4 optional pixel pets (off by default).
+- Built-in **Komari / Nezha (v1·v0) / NodeGet / generic JSON** server probe and **Public / 🔒 Private** site bookmarks.
 
----
-
-## 💬 More Highlights: `/add` Quizzes · `/set` Animated Emblems · 1-Click Fork Sync
+### 4 · Zero-Command Audio Playlist & In-Panel Vinyl Turntable
 
 <div align="center">
-  <p><b>🎭 3-Second Sticker Quizzes via <code>/add</code> · Instant <code>/start</code> Verification</b></p>
-  <img src="docs/assets/showcase-antispam.png" alt="Send any static or animated TG sticker via /add to create custom visual anti-spam quizzes" width="96%" />
-  <br /><br />
-  <p><b>✨ Animated Sticker Emblems via <code>/set</code> · Saved Collection & 0ms Edge Splash</b></p>
-  <img src="docs/assets/showcase-badges.png" alt="Send /set with any sticker or custom emoji to update the animated main emblem" width="96%" />
-  <br /><br />
-  <p><b>🔄 Fork Deploy · In-App Release Reminder · 1-Click Fork Sync (100% Data Preserved)</b></p>
-  <img src="docs/assets/showcase-updater.png" alt="In-panel release reminder and one-click Fork sync for Cloudflare deployments" width="96%" />
+  <img src="docs/assets/demo-music.webp" alt="Forward Telegram audio to auto-build playlist with in-panel streaming and DM lossless fallback" width="94%" />
+</div>
+
+- Forward any Telegram audio file (multi-select supported) to your Bot DM to build your **🎵 最近在听** playlist (auto-hidden when empty); ≤20MB streams across tabs in the mini turntable while >20MB lossless tracks auto-route to **🎧 私聊听** via zero-egress `sendAudio`.
+
+### 5 · Responsive Across Phones (iOS / Android), Foldables, iPad & Desktop + Bilingual UI
+
+Adapts seamlessly from compact 360px iOS / Android screens to wide-screen foldables (iPhone Duo), iPad, and desktop — dual-column cards & Split View visitor chat on wide screens, with built-in Simplified Chinese / English UI (`Auto` + top-bar `EN / 中` toggle) and zero-overflow narrow-screen layouts.
+
+<div align="center">
+  <img src="docs/assets/duo/duo-before-after.webp" alt="Before and after wide-screen dual-column layout on foldables and tablets" width="96%" />
 </div>
 
 <details>
-<summary><b>📱 Expand 4-Tab Retina Static Mini App Gallery (Card · Sites · Probe · Dark Theme)</b></summary>
+<summary><b>📱 Expand Full Screenshot Gallery (Anti-Spam / Probe / Themes / Share Posters / Mobile 4-Tab)</b></summary>
 
 <br />
 <div align="center">
-  <p><b>🪪 1 · Personal Card & Direct PM Wake-Up　｜　🌐 2 · Public & Private Dual-Layer Sites</b></p>
+  <p><b>🛡️ Anti-Spam Suite: Sticker Quizzes · 5-Layer Shield · 6 Ad-Keyword Presets & Split View Chat</b></p>
+  <img src="docs/assets/duo/duo-shield-all.webp" alt="Anti-Spam Suite: Sticker Quizzes, 5-Layer Shield, 6 Ad-Keyword Presets and Split View Chat" width="96%" />
+  <br /><br />
+  <p><b>📡 2-Column Multi-Protocol Probe & Draggable Day/Night Slider</b></p>
+  <img src="docs/assets/duo/duo-probe-daynight.webp" alt="2-Column Multi-Protocol Probe and Midnight Sites with Draggable Day/Night Slider" width="96%" />
+  <br /><br />
+  <p><b>🎨 5 Porcelain Palettes · Turntable & Optional Pixel Pets · 12 Animated Statuses & D1 Sync</b></p>
+  <img src="docs/assets/duo/duo-visuals-details.webp" alt="5 Porcelain Palettes, Turntable & Pixel Pets, 12 Animated Statuses and D1 1-Click Sync" width="96%" />
+  <br /><br />
+  <p><b>🪪 Light & Dark QR Share Posters · <code>/set</code> Custom Sticker Emblems · In-Panel 1-Click Fork Sync</b></p>
+  <img src="docs/assets/showcase-share.png" alt="Light and dark rose-porcelain QR card share posters" width="96%" />
+  <br /><br />
+  <img src="docs/assets/showcase-badges.png" alt="Custom sticker emblem on Personal Card and animated status presets" width="96%" />
+  <br /><br />
+  <img src="docs/assets/showcase-updater.png" alt="In-panel update check, feedback entry, and one-click Fork sync" width="96%" />
+  <br /><br />
+  <p><b>📱 Mobile 4-Tab Gallery (Card · Sites · Probe · Dark Theme & Media Archive)</b></p>
   <img src="docs/assets/preview-row1.png" alt="1 Personal Card & Contact Etiquette · 2 Public & Private Sites" width="96%" />
   <br /><br />
-  <p><b>📡 3 · Multi-Protocol Probe (Komari / Nezha / NodeGet / JSON)　｜　🛡️ 4 · 4-Layer Anti-Spam & Visitor List</b></p>
-  <img src="docs/assets/preview-row2.png" alt="3 Multi-Protocol Server Probe (Komari / Nezha / NodeGet / JSON) · 4 Visitors & 4-Layer Anti-Spam Shield" width="96%" />
+  <img src="docs/assets/preview-row2.png" alt="3 Multi-Protocol Server Probe · 4 Visitors & 5-Layer Anti-Spam Shield" width="96%" />
   <br /><br />
-  <p><b>🌙 Dark Rose-Obsidian Theme　｜　🖼️ Exchanged Photos Gallery & Link Archive (Filtered by Sender)</b></p>
   <img src="docs/assets/preview-row3.png" alt="Dark Rose-Obsidian Theme & Exchanged Photos Gallery" width="96%" />
 </div>
 </details>
 
 ---
 
-## ✨ Key Features
+## <img src="docs/assets/stickers/rose.webp" width="24" height="24" align="absmiddle" /> 5-Layer Anti-Spam Architecture & 5 Verification Modes
 
-- **💬 In-Panel Direct Text/Photo Chat + Media Archive + `/bind` Forum Inbox**
-  - **Chat Right Inside the Mini App**: Tap **`💬 聊过` (Chat)** on any visitor card to inspect the last 60 message bubbles, **type text or upload photos directly from the Mini App**, and **recall sent messages in 1 tap** — every reply silently mirrors to the visitor's Forum Topic so both surfaces stay in sync.
-  - **Automatic Photo & Link Archive**: Exchanged photos (HMAC-signed private proxy + lightbox) and links are automatically archived by sender (`Visitor` / `Me`); send **`/bind`** inside a private Topics group for 1-click inbox setup (no `-100...` ID lookup), with `/del` topic recall and 1-tap Ban/Unban/Trust.
-- **🎭 1-Tap Static/Animated Sticker Visual Quizzes (`/add`)**
-  - Send `/add` to your bot, drop any static or animated Telegram sticker you love + space-separated choices, and create a custom visual quiz in 3 seconds — or pick directly from sticker packs inside Settings. Humans pass in 1 second while automated spam bots hit a wall.
-- **🛡️ 4-Layer Intelligent Anti-Spam Shield (Millisecond Edge Latency)**
-  1. **Layer 1 · CAS Global Blacklist**: Checks [Combot Anti-Spam (CAS)](https://cas.chat/) on first contact from unverified strangers (KV-cached, zero friction for real users) to silently drop known spam userbots.
-  2. **Layer 2 · Unsolicited Media/Flyer Block & Auto-Escalation**: Blocks unverified first-message ad flyers (USDT/casino/VPN posters), channel forwards, and external links, auto-escalating high-risk senders to Cloudflare Turnstile.
-  3. **Layer 3 · Zero-Latency Visual/Emoji Challenges + Script-Trap Honeypot**: Switch freely among Sticker Quizzes, 3×3 Emoji Odd-One-Out/Pick, Local Quizzes, and CF Turnstile; includes a bottom script-trap decoy button (defaults to temporary cooldown so misclicking humans are never permanently locked out, with an optional instant-ban mode).
-  4. **Layer 4 · De-Obfuscated Keyword Filter & Edit Guard**: Strips zero-width characters, full-width Unicode (NFKC), and Cyrillic homoglyphs; monitors `edited_message` to catch "send normal text then edit into spam" bypasses.
-- **⚡ 0.2-Second Personal Mini App Panel, Pixel Day/Night Slider & Animated Sticker Emblems**
-  - Edge-injected customizable splash screen (`emblem` breathing halo / `emoji` bounce / `skeleton` shimmer) + local SWR cache + single-key admin overview cache (50× fewer KV reads); features an original **224×84 pixel Day/Night bubble slider** (Light / Follow Telegram / Dark Rose-Obsidian with circular View Transition reveal) synced to Telegram native chrome.
-  - Send `/set` with any `.webp` / `.webm` / 60fps `.tgs` sticker or Custom Emoji to instantly update your main emblem; 3-way privacy card avatar (`bot` default / server-proxied `owner` TG avatar / `custom` URL) + fully editable & hideable ticket stub labels.
-  - Admin-only **Owner Overview** card on the home tab, automatic **What's New** release modal after upgrades, built-in **In-App Version Checker & optional 1-click Fork Sync**, plus optional 1-click **Group Check-in, Points & Badges System**.
-- **🌐 Public / Private Site Directory & 📡 Modular Multi-Protocol Probe**
-  - Categories, search, drag-free reordering, and 1-tap **`Public` vs `🔒 Private`** visibility toggle (private sites are strictly omitted server-side for non-admins).
-  - Pluggable probe registry supporting **Komari (v2/v1)**, **Nezha (v1 public WebSocket / v1 REST / v0 REST)**, **NodeGet (NodeSeek official probe)**, and **Generic JSON** probes, with built-in connection testing, redirect-loop protection, 15s edge caching, and **`🔒 Private (Admin Only)`** visibility toggle.
-- **🤖 Verification-First `/start`, Auto-Reply & Keyword Engine**
-  - **Instant Onboarding**: Saving your welcome text auto-syncs Telegram's pre-Start intro box (`setMyDescription`); strangers tapping `/start` (or the card's PM button) immediately get a verification challenge and can type right after passing; configurable verification grace period (`1–3650` days) and live bottom-left menu button toggle without re-running `/setup`.
-  - **Busy Auto-Reply & Keyword Rules (up to 50)**: Per-visitor KV cooldown receipts + case-insensitive **contains/exact** keyword rules (forward to admin or silent direct reply), strictly gated behind verification.
+<div align="center">
+  <img src="docs/assets/shield-5layers-en.png" alt="RosePanel 5-Layer Anti-Spam Shield Mindmap" width="100%" />
+  <br /><br />
+  <img src="docs/assets/duo/showcase-curve-verify.webp" alt="Self-Hosted Broken-Curve Drag-to-Connect Verification: Light pending and Dark solved" width="88%" />
+</div>
 
----
-
-## 🛡️ 4-Layer Anti-Spam Architecture
-
-```mermaid
-flowchart LR
-  U["Stranger PMs Bot"] --> L1{"Layer 1 · CAS Global Blacklist"}
-  L1 -- "Known Spammer" --> DROP["🚫 Silent Drop & Logged"]
-  L1 -- "Clean User" --> L2{"Layer 2 · Risk & De-Obfuscation"}
-  L2 -- "Banned Keyword / Edit Bypass" --> DROP
-  L2 -- "Ad Flyer / Forward / URL" --> TS["🛡️ Auto-Escalate to CF Turnstile"]
-  L2 -- "Normal Message" --> CH["🎭 Sticker Quiz / 🎯 Emoji Pick"]
-  CH -- "Trap / Repeated Fail" --> COOL["⏳ Cooldown Lock (or Instant Ban)"]
-  CH -- "Passed (30-Day Grace)" --> INBOX["💬 Forward to Forum Topic + Mini App Archive"]
-  TS -- "Verified" --> INBOX
-```
-
-Switch anytime among **4 human-verification modes** inside **⚙️ Settings → 防骚扰验证 (Anti-Spam Verification)**:
+Switch anytime inside **⚙️ Settings → 防骚扰验证** (or disable verification for direct forwarding), with visual controls for **Zero-Key High-Risk Auto-Escalation**, **New Visitor Probation** (holds links, `@username` mentions, contact info, or forwards for silent approval with domain allowlists and ordered replay), and **6 grouped ad-phrase blocked keyword presets**:
 
 | Mode | Experience & Mechanism | Anti-Abuse Protection |
 | :--- | :--- | :--- |
-| **🎭 Custom Sticker Quiz (Recommended)** | Use `/add` (or the in-panel sticker pack builder) to turn your collected animated/static stickers into custom visual quizzes — **1s for humans, high barrier for spam scripts** | Reshuffle on error: with several quizzes it switches to a different sticker; with a single quiz it reorders the correct answer and decoys. Cleans up after passing + honeypot & cooldown |
-| **🎯 Emoji Odd-One-Out / Pick (Default)** | 3×3 pure-icon inline grid alternating odd-one-out and semantic pick — **zero latency, ~0.5s for humans** | Reshuffles on first mistake; 2 consecutive failures trigger silent 10-min cooldown (configurable) |
-| **📝 Local Quiz** | 2×2 local commonsense buttons, zero external calls | New question with reshuffled options on error + honeypot + silent cooldown |
-| **🛡️ CF Turnstile Strict Mode** | 1-tap escalation during targeted raids; native Cloudflare Turnstile inside Telegram WebApp with server-side `siteverify` | Auto-falls back to Emoji mode if Turnstile keys aren't set |
-
-- **🔀 Reshuffle on every mistake (no answer memorizing)**: For all three button modes (Sticker Quiz / Emoji / Local Quiz), one wrong tap instantly brings a new challenge with the correct answer and decoys reshuffled. **Even if the same question comes up again, the correct answer's button position is re-randomized**, so scripts can't reliably pass by remembering a button position; hitting the failure limit (default 2) triggers a silent cooldown.
+| **〰️ Broken-Curve Drag (Zero-Key High Defense)** | 100% self-hosted on Workers: dynamically renders 1.5× Retina indexed PNGs of a multi-bend broken curve & draggable missing segment (auto thumb-lift on touch). **Auto-triggers on high-risk spam whenever Turnstile keys are not set** | Same-color/width decoy broken arcs + server-only target coordinates + timing & drag sanity checks; D1 (`DB`) enforces cross-isolate atomic single-use nonces & failure budgets |
+| **🎭 Custom Sticker Quiz (Recommended)** | Use `/add` or the in-panel pack browser to turn animated/static stickers into visual quizzes — **1s for humans** | Reshuffle on error + atomic step lock against concurrent blasts + honeypot & cooldown |
+| **🎯 Emoji Odd-One-Out / Pick (Default)** | 3×3 pure-icon inline grid — **zero latency** | Reshuffles on mistake + atomic concurrency lock; consecutive failures trigger silent cooldown |
+| **📝 Local Quiz** | 2×2 local commonsense buttons, zero external calls | New question with reshuffled options + atomic lock + honeypot & cooldown |
+| **🛡️ CF Turnstile Strict Mode** | Native Cloudflare Turnstile inside Telegram WebApp with server-side `siteverify` | Auto-falls back to self-hosted Broken-Curve Drag if Turnstile keys aren't set |
 
 ---
 
-## 🧩 Modular Add-Ons & 🤖 AI-Guided Setup
+<a id="deploy"></a>
+## <img src="docs/assets/stickers/comet.webp" width="22" height="22" align="absmiddle" /> Fast Deploy (Free Tier)
 
-Unused modules stay completely hidden and add zero overhead; includes [AGENTS.md](AGENTS.md) so AI assistants ask which modules you want before deploying:
+> First-time setup takes ~**10–20 minutes** (~**3–5 minutes** if migrating an existing Telegram PM bot token).
 
-| Module | Default | Activation | Notes |
+### Before You Start: Prepare These 4 Values in 1 Minute
+
+| Variable | Cloudflare Type | Where to Get It | ⚠️ Watch Out |
 | :--- | :---: | :--- | :--- |
-| **🪪 Personal Card + 🌐 Public/Private Sites** | Core | `BOT_TOKEN` + `TOPIC_MAP` KV | Lightweight baseline with animated TG sticker emblems & dual-layer sites |
-| **📡 Pluggable Server Probe** | Optional | Pick provider & URL in Mini App | Supports **Komari / Nezha (v1/v0) / NodeGet / Generic JSON**; hidden when unconfigured or Admin Only |
-| **👤 Bidirectional PM Bot + 4-Layer Shield** | Optional | Send `/bind` in Topics group (or `SUPERGROUP_ID`) | Forum Topics inbox, photo/link archive, CAS & sticker verification |
-| **🛡️ CF Turnstile Strict Mode** | Optional | `TURNSTILE_SITE_KEY` & `SECRET` | Auto-escalates high-risk ads or toggle manually in Settings |
-| **🌸 Group Check-in, Points & Badges** | Optional | `ENABLE_CHECKIN="true"` or in-app switch | Off by default for personal cards; 1-click on for group communities |
+| **`BOT_TOKEN`** | **Secret** | Official **[@BotFather](https://t.me/BotFather)** → `/newbot` (or `/mybots → API Token`) | **Never share publicly or commit to GitHub** |
+| **`BOT_USERNAME`** | **Text** | Your bot's username ending in `bot` (e.g., `my_rose_bot`) | **No leading `@`** |
+| **`ADMIN_IDS`** | **Text** | Official **[@userinfobot](https://t.me/userinfobot)** → copy your numeric `Id:` | Your **own** numeric UID; **must be Text, not Secret** |
+| **`WEBHOOK_SECRET`** | **Secret** | **Make up any password yourself** (e.g., `rose2026pass`) | Letters, digits, `-`, `_` only (no spaces or `& ? #`) |
 
----
+### Option 1: Fork + Cloudflare Git Integration (Recommended ★ · 4 Steps)
 
-## 🚀 Fast Deployment (Free in 5 Minutes)
-
-### Option 1: Zero-Local-Setup Web Deploy (Easiest ★)
-
-1. **Recommended for effortless future upgrades**: Click **Fork** at the top right, then import your fork in Cloudflare Dashboard → **Workers & Pages → Create → Workers → Import a repository** (enables `Sync fork` & in-app 1-click updates). Or click **Deploy to Cloudflare** at the top for an instant first-time try:
-   - **Build command**: `npm run build`
-   - **Deploy command**: `npx wrangler deploy`
-2. In **Settings → Variables & Bindings**, confirm `TOPIC_MAP` KV is bound and set 4 core variables: `BOT_TOKEN` (Secret), `WEBHOOK_SECRET` (Secret), `ADMIN_IDS` (**Text variable** with your numeric UID — if 1-click deploy created it as a Secret, delete and re-add as Text), `BOT_USERNAME` (without `@`).
-3. Visit `https://<your-domain>/setup?secret=<WEBHOOK_SECRET>` once until you see `"ok": true`.
-4. *(For bidirectional PM)* Create a private group with **Topics** enabled, add the bot as Administrator, and send **`/bind`** inside the group!
-
-### Option 2: 4-Step Terminal Quickstart (macOS / Linux / Windows — Zero Dashboard Clicking)
-
-```bash
-# 1. Clone & install dependencies (Node.js 20+)
-git clone https://github.com/mango0114/rose-panel-bot.git && cd rose-panel-bot && npm ci
-
-# 2. Login & deploy (Wrangler v4 auto-provisions TOPIC_MAP KV)
-#    Replace with your numeric TG UID and bot username (without @)
-npx wrangler login
-npm run build && npx wrangler deploy --var ADMIN_IDS:YOUR_NUMERIC_UID --var BOT_USERNAME:YOUR_BOT_USERNAME
-
-# 3. Set the 2 secrets interactively
-npx wrangler secret put BOT_TOKEN
-npx wrangler secret put WEBHOOK_SECRET
-
-# 4. Register webhook & bot menu (expect {"ok":true,...})
-curl -s "https://<your-worker-domain>/setup?secret=<YOUR_WEBHOOK_SECRET>"
-```
-
-> *(For bidirectional PM)* Create a private group with **Topics** enabled, add the bot as Administrator, and send **`/bind`** inside the group.
+1. **Fork this repository** via the top-right **Fork** button (required for 1-click in-panel Fork sync updates).
+2. **Import into Cloudflare Workers**: Cloudflare Dashboard → **Workers & Pages → Create → Workers → Import a repository** → select your Fork → Build: `npm run build`, Deploy: `npx wrangler deploy` → **Save and Deploy** (Wrangler v4 auto-provisions `TOPIC_MAP` KV and `rose-panel-bot` D1).
+3. **Add the 4 variables** in Worker **Settings → Variables & Bindings** with the exact types above (**Secret / Text**) and deploy.
+4. **Activate once** in your browser:
+   ```text
+   https://<your-worker-domain>/setup?secret=<YOUR_WEBHOOK_SECRET>
+   ```
+   Seeing **`"ok": true`** means you're **🎉 live!** Message `/start` to your Bot to start receiving PMs and open your personal panel.
 
 <details>
-<summary><b>🛠️ Prerequisites (Windows / macOS) & Linux VPS / Docker / Self-Hosted</b></summary>
+<summary><b>✨ Optional Post-Setup (/newapp Direct Links · /bind Forum Topics · AI & CLI Deploy)</b></summary>
 
-- **Windows**: `winget install --id Git.Git -e && winget install --id OpenJS.NodeJS.LTS -e`
-- **macOS**: `brew install git node`
-- **Linux (Git & Node.js 22)**:
-  - Debian / Ubuntu: `sudo apt update && sudo apt install -y curl git ca-certificates && curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt install -y nodejs`
-  - CentOS / Rocky / Alma: `sudo dnf install -y curl git && curl -fsSL https://rpm.nodesource.com/setup_22.x | sudo bash - && sudo dnf install -y nodejs`
-  - Arch: `sudo pacman -Syu --noconfirm git nodejs npm` | Alpine: `apk add --no-cache git nodejs npm`
-
-#### Headless VPS Deploy to Cloudflare Workers
-```bash
-git clone https://github.com/mango0114/rose-panel-bot.git && cd rose-panel-bot && npm ci
-export CLOUDFLARE_API_TOKEN="YOUR_CLOUDFLARE_API_TOKEN"
-npm run build && npx wrangler deploy --var ADMIN_IDS:YOUR_NUMERIC_UID --var BOT_USERNAME:YOUR_BOT_USERNAME
-echo "YOUR_BOT_TOKEN" | npx wrangler secret put BOT_TOKEN
-echo "YOUR_RANDOM_SECRET" | npx wrangler secret put WEBHOOK_SECRET
-curl -s "https://<your-worker-domain>/setup?secret=<YOUR_RANDOM_SECRET>"
-```
-
-#### One-Line Docker Deploy
-```bash
-git clone https://github.com/mango0114/rose-panel-bot.git && cd rose-panel-bot
-docker run --rm -it -v "$PWD":/app -w /app -e CLOUDFLARE_API_TOKEN="YOUR_API_TOKEN" node:22-alpine \
-  sh -c "npm ci && npm run build && npx wrangler deploy --var ADMIN_IDS:YOUR_NUMERIC_UID --var BOT_USERNAME:YOUR_BOT_USERNAME"
-```
-
-#### Self-Host on Your Own VPS (with Caddy HTTPS)
-```bash
-npm ci && npm run build && cp .dev.vars.example .dev.vars
-# Edit .dev.vars with real secrets (DEV_PREVIEW only works on localhost; keep it "false" in production)
-npx wrangler dev --ip 127.0.0.1 --port 8787 --persist-to ./.wrangler/state --show-interactive-dev-session=false
-```
-Reverse-proxy `127.0.0.1:8787` with Caddy (`reverse_proxy 127.0.0.1:8787`) for automatic HTTPS.
+- **Direct Mini App links & QR posters**: run `/newapp` in `@BotFather` with URL `https://<your-worker-domain>/` and short name `panel`, then add Text var `APP_SHORT_NAME = panel`.
+- **High-volume Forum Topic inbox**: create a private group with **Topics** enabled, add your Bot as admin (Manage Topics + Delete Messages), and send `/bind` inside the group (`/unbind` switches back to Bot DM push).
+- **AI-assisted deploy**: open this repo in Antigravity / Claude Code / Codex / Cursor and say: `Read AGENTS.md first, ask which modules I want, then deploy RosePanel Bot step by step.`
+- **CLI deploy**:
+  ```bash
+  git clone https://github.com/mango0114/rose-panel-bot.git && cd rose-panel-bot && npm ci
+  npx wrangler login
+  npm run build && npx wrangler deploy --var ADMIN_IDS:YOUR_UID --var BOT_USERNAME:your_bot
+  npx wrangler secret put BOT_TOKEN && npx wrangler secret put WEBHOOK_SECRET
+  curl -s "https://<your-worker-domain>/setup?secret=<YOUR_WEBHOOK_SECRET>"
+  ```
 </details>
 
 ---
 
-## ⚙️ Environment Variables
+<a id="upgrade"></a>
+## <img src="docs/assets/stickers/butterfly.webp" width="22" height="22" align="absmiddle" /> Safe In-Place Upgrade (100% Data Preserved)
 
-| Variable | Type | Required | Notes |
-| :--- | :--- | :---: | :--- |
-| `TOPIC_MAP` | KV Binding | ✅ | Stores panel config, sites, visitor archive, and check-ins |
-| `BOT_TOKEN` | Secret | ✅ | Telegram Bot Token from `@BotFather` |
-| `ADMIN_IDS` | Text | ✅ | Owner numeric UID, comma-separated (`<0.1ms` in-memory fast auth, 0 KV writes) |
-| `WEBHOOK_SECRET` | Secret | ✅ | Random secret protecting Webhook (`/` & `/webhook`) & `/setup` (`/setup` refuses to run without it) |
-| `BOT_USERNAME` | Text | Recommended | Bot username without `@` |
-| `APP_SHORT_NAME` | Text | Recommended | BotFather `/newapp` short name (e.g. `panel`) |
-| `SUPERGROUP_ID` | Text | Optional | Forum group ID (**recommended: simply run `/bind` in your group!**) |
-| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET` | Text / Secret | Optional | Required only for CF Turnstile strict mode |
-| `PROBE_PROVIDER` | Text | Optional | Probe provider: `komari` (default) / `nezha` / `nodeget` / `json` |
-| `PROBE_URL` / `PROBE_API_KEY` | Text / Secret | Optional | Probe URL & optional auth (legacy `KOMARI_URL` / `KOMARI_API_KEY` remain compatible; also configurable & testable in Mini App) |
+> [!WARNING]
+> ① **Never click Deploy to Cloudflare again or create a new Worker** — that spawns an empty duplicate instance;  
+> ② **Deploying 2+ instances on the same Cloudflare account**: change `database_name` in each repo's `wrangler.toml` (e.g., `rose-panel-bot-2`) so instances never share one D1 database.
+
+- **Fork deployments**: Open Mini App **⚙️ Settings → 版本更新**, check for updates, and click **Sync fork** (zero secrets) or 1-click sync (with a single-repo Fine-grained Token). KV data stays untouched and chat history migrates automatically to D1.
+- **CLI deployments**: `git pull && npm ci && npm run build && npx wrangler deploy --keep-vars`.
 
 ---
 
-## 🤖 Commands
+<a id="privacy"></a>
+## <img src="docs/assets/stickers/lock.webp" width="22" height="22" align="absmiddle" /> Your Data & Security
 
-- **Everyone**: `/start` · `/panel` · `/me` · `/checkin` (community mode) · `/rank` (community mode)
-- **Admin PM**: `/set` (animated sticker emblem) · `/add` (add custom sticker quiz) · `/resetbadge` · `/cancel`
-- **Admin Forum Topics**: `/bind` (1-click inbox bind) · `/unbind` · `/del` (reply to recall PM) · `/info` · `/ban` · `/unban` · `/trust` · `/reset` · `/close` · `/open`
-
----
-
-## ❓ FAQ
-
-**Q: No ⚙️ Settings button in the top-right corner and no "Visitors" tab at the bottom?**  
-The panel recognized you as a regular guest — almost always because `ADMIN_IDS` is missing or mismatched:
-1. Message [@userinfobot](https://t.me/userinfobot) on Telegram to get **your personal account's numeric UID** (not your `@username` and not the bot's ID).
-2. Open Cloudflare Worker → **Settings → Variables & Bindings** → check `ADMIN_IDS` (**Text** type). If 1-click deploy created it as a hidden **Secret** (so you can't inspect it, or it held the old placeholder `123456789`), delete it and re-add `ADMIN_IDS` as a **Text** variable with your real numeric UID.
-3. Save & redeploy, then close and reopen the Mini App **inside Telegram** (if you rely on forum-group admin detection without `ADMIN_IDS`, make sure you ran `/bind` inside your Topics group).
-
-**Q: How do I update an existing deployment? Do I need to edit Cloudflare KV?**  
-**No — upgrades only update code and never touch Cloudflare KV!** All profile data, sites, probe settings, visitor history, and verification state are **100% preserved** (⚠️ do **not** click the *Deploy to Cloudflare* button again, as that creates a brand-new empty Worker & KV):
-- **GitHub Fork (easiest)**: Click **Sync fork → Update branch** on your fork (from `v1.4.0+` you can also sync right inside **⚙️ Settings → 版本更新 (Updates)**); Cloudflare rebuilds automatically in ~30s.
-- **Let an AI Assistant upgrade in-place (for Deploy-button copies / CLI users)**: Send this prompt to Antigravity / Claude Code / Codex / Cursor:
-  ```text
-  Read AGENTS.md in https://github.com/mango0114/rose-panel-bot and upgrade my existing RosePanel Bot deployment to the latest release: merge upstream/main into my own GitHub repo and push so Cloudflare rebuilds automatically. Do NOT create a new Worker, KV, or Bot; if deploying via wrangler, verify the Worker name and TOPIC_MAP KV ID match my existing setup first and use --keep-vars.
-  ```
-- **Standalone copy (Deploy button) / Local CLI**: Either Fork the upstream repo once and reconnect Cloudflare Build to your fork, or sync via Git (`git fetch upstream && git merge upstream/main --allow-unrelated-histories && git push origin main`).
+- **Zero Telemetry & Zero Third-Party Relays**: Your Bot Token, config, private sites, and visitor archive stay **100% inside your own Cloudflare Workers + KV / D1**.
+- **Strict Access Control**: All Mini App endpoints verify Telegram `initData` HMAC-SHA256 signatures; visitor chat photos/stickers use short-lived signed proxies; `/api/sticker` and `/api/avatar` enforce allowlists and owner avatar privacy; `BOT_TOKEN` never touches the frontend.
 
 ---
 
-## 🙏 Credits & Tech Stack
+<a id="faq"></a>
+## <img src="docs/assets/stickers/ok.webp" width="22" height="22" align="absmiddle" /> FAQ
 
-- Integrations & Compatibility: [Komari Monitor](https://github.com/komari-monitor/komari) · [Combot Anti-Spam (CAS)](https://cas.chat/) · [jikssha/telegram_private_chatbot](https://github.com/jikssha/telegram_private_chatbot)
-- Built With: [Cloudflare Workers](https://workers.cloudflare.com/) · [Telegram Mini Apps](https://core.telegram.org/bots/webapps) · [React](https://react.dev/) · [Vite](https://vitejs.dev/) · [Lucide Icons](https://lucide.dev/) · [lottie-web](https://github.com/airbnb/lottie-web)
+<details>
+<summary><b>Free Telegram accounts can't block direct DMs — is this still useful without Premium?</b></summary>
+
+To be transparent: Telegram's "My Contacts & Premium Users only" DM lock does require Telegram Premium, so chatting loudly in public big groups on your main account can still attract group scrapers. Even without Premium, RosePanel is still genuinely useful:
+1. **Hide your main account from external scrapers**: clear your main `@username`, disable phone lookup & forwarded-message linking, and only share `@your_bot` publicly (forums, GitHub, blog, channels). Strangers must pass the 5-layer shield and two-way replies never expose your main UID or handle.
+2. **Zero-Premium placements**: `@your_bot` is natively clickable inside a free 70-char profile bio, and free accounts can also attach a 1-person Personal Channel for long intros & links (1-tap templates are built into **Share** and **⚙️ Settings → Welcome**).
+3. **Private console & auto-reply desk**: pin the bot for your Komari/Nezha probe dashboard (with billing & 12-slot ping heatmap), private bookmarks, audio playlist, and keyword auto-replies regardless of Premium status.
+</details>
+
+<details>
+<summary><b>Can I use it without creating a Telegram group?</b></summary>
+
+Yes! Setting `ADMIN_IDS` enables Bot DM push out of the box (quote-reply to respond, plus direct chat/photos inside the Mini App). You can optionally `/bind` a Forum Topic supergroup anytime for isolated per-visitor threads.
+</details>
+
+<details>
+<summary><b>I don't see the ⚙️ Settings button, or the Bot doesn't reply after `/setup`</b></summary>
+
+Missing ⚙️ Settings almost always means `ADMIN_IDS` was saved as a **Secret** instead of **Text**, or contains the Bot ID instead of your personal numeric UID. If the Bot isn't replying, verify `https://<domain>/setup?secret=<WEBHOOK_SECRET>` returned `"ok": true`.
+</details>
+
+<details>
+<summary><b>Will Cloudflare's 1,000/day free KV write limit run out?</b></summary>
+
+Keep the default **D1 (`DB`)** binding enabled: chat history, message maps, atomic rate-limit locks, and spam counters all run in D1 (100k writes/day free). Even on KV-only deployments, normal panel loads use 2 KV reads / 0 writes, and keyword-spam cooldowns prevent flood exhaustion.
+</details>
+
+<details>
+<summary><b>How do I run multiple bots on one Cloudflare account?</b></summary>
+
+Give each repository a distinct `name` and `database_name` in `wrangler.toml` (e.g., `rose-panel-bot-2`) and a separate `TOPIC_MAP` KV namespace.
+</details>
 
 ---
 
-## 🧧 Support & Sponsors
+## <img src="docs/assets/stickers/flower.webp" width="22" height="22" align="absmiddle" /> Feedback & Credits
 
-**RosePanel Bot** is 100% free and open-source under the MIT License with zero paywalls and zero telemetry. If it helped block Telegram spam or gave you a personal panel you love, feel free to buy the author a coffee / AI compute credits ☕✨
+- **Issues & Feature Requests**: Open a ticket on **[GitHub Issues](https://github.com/mango0114/rose-panel-bot/issues/new/choose)** (never paste `BOT_TOKEN` or `WEBHOOK_SECRET`).
+- **Credits & Stack**: [Komari Monitor](https://github.com/komari-monitor/komari) · [Combot Anti-Spam (CAS)](https://cas.chat/) · [jikssha/telegram_private_chatbot](https://github.com/jikssha/telegram_private_chatbot) · [Cloudflare Workers](https://workers.cloudflare.com/) · [React](https://react.dev/) · [Vite](https://vitejs.dev/) · [Lucide Icons](https://lucide.dev/) · [lottie-web](https://github.com/airbnb/lottie-web)
 
-- **Live Demo & Contact**: 👉 **[@Rose202_bot](https://t.me/Rose202_bot)** (try the 0.2-second personal panel and custom sticker quiz live!)
-- **Privacy-Friendly Sponsorship (Alipay Red-Packet Passcode)**: Send an Alipay passcode red packet + your desired display name & message (anonymous welcome) to **[@Rose202_bot](https://t.me/Rose202_bot)** and we'll add you to the Sponsors Wall below!
+---
 
-### 🏆 Sponsors Wall
+<a id="sponsor"></a>
+## <img src="docs/assets/stickers/heart.webp" width="24" height="24" align="absmiddle" /> Support RosePanel
 
-Thank you to our generous supporters for keeping this open-source project evolving!
+<div align="center">
+
+<sub>🌹 🌹 🌹</sub>
+
+RosePanel Bot is **100% free, open-source, and zero-telemetry**.<br />
+If it blocked Telegram spam for you or gave you a personal panel you enjoy, feel free to treat the author to a candy or AI compute credits 🍬
+
+<p>
+  <a href="https://afdian.com/a/rose99"><img src="https://img.shields.io/badge/Afdian-Sponsor%20Creator-6759A8?style=for-the-badge&logo=buymeacoffee&logoColor=white&labelColor=2E3136" alt="Sponsor on Afdian" /></a>
+  <img src="https://img.shields.io/badge/USDT-BEP20-2D8A68?style=for-the-badge&logo=tether&logoColor=white&labelColor=2E3136" alt="USDT BEP20" />
+</p>
+
+| Afdian (WeChat Pay / Alipay) | USDT (BNB Smart Chain / BEP20) | Alipay Password Red Packet |
+| :---: | :---: | :---: |
+| [**afdian.com/a/rose99**](https://afdian.com/a/rose99)<br /><sub>Monthly or one-time support<br />Leave a nickname for the Sponsors Wall</sub> | <img src="docs/assets/usdt-bep20.png" width="160" alt="USDT BEP20 QR Code" /><br /><code>0x4e93f3cbdd3f36c9c1d78cf89aa9d0e065dd5e7d</code> | Message [**@Rose202_bot**](https://t.me/Rose202_bot)<br /><sub>Send passcode + display name & note<br />Zero fee · Anonymous welcome</sub> |
+
+<sub>Before sending USDT, verify the network is <b>BEP20 (BNB Smart Chain)</b> and the address matches exactly; transfers on other networks or assets may be unrecoverable.<br />Starring the repo, sharing it, or opening helpful issues is equally appreciated!</sub>
+
+</div>
+
+<br />
 
 <details open>
-<summary><b>View full sponsors list (Be the first supporter 🌸)</b></summary>
+<summary><b>🏆 Sponsors Wall (Thank you to every supporter 🌸)</b></summary>
 
-| # | Sponsor | Amount | Message |
+| # | Sponsor | Amount | Note |
 | :---: | :---: | :---: | :--- |
-| 1 | *First spot open* | — | Light up the open-source sponsors wall ✨ |
+| 1 | Anonymous | ¥6.66 | 机器人很好用，感谢 (The bot works great, thanks!) |
 
 </details>
 
 ---
 
-## 🌟 Star History
+## <img src="docs/assets/stickers/star.webp" width="22" height="22" align="absmiddle" /> Star History
 
 <a href="https://www.star-history.com/#mango0114/rose-panel-bot&Date">
  <picture>
@@ -338,6 +299,6 @@ Thank you to our generous supporters for keeping this open-source project evolvi
 
 <div align="center">
   <br />
-  <b>⭐ If you find this project helpful, please consider giving it a Star!</b><br /><br />
+  <img src="docs/assets/stickers/star.webp" width="20" height="20" align="absmiddle" /> <b>If you find RosePanel Bot useful, please consider giving it a Star!</b> <img src="docs/assets/stickers/sakura.webp" width="20" height="20" align="absmiddle" /><br /><br />
   <sub>MIT License © 2026 <a href="https://github.com/mango0114">mango0114</a></sub>
 </div>

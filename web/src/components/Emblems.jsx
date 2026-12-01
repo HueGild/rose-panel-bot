@@ -29,6 +29,7 @@ export function LottieSticker({ src, size = 60, fallback = '🌸' }) {
 
   useEffect(() => {
     let anim = null;
+    let observer = null;
     let cancelled = false;
     setFailed(false);
 
@@ -49,6 +50,17 @@ export function LottieSticker({ src, size = 60, fallback = '🌸' }) {
           autoplay: true,
           animationData,
         });
+        if (typeof IntersectionObserver !== 'undefined' && containerRef.current) {
+          observer = new IntersectionObserver(
+            (entries) => {
+              const visible = entries.some((entry) => entry.isIntersecting);
+              if (visible) anim?.play?.();
+              else anim?.pause?.();
+            },
+            { threshold: 0.05 }
+          );
+          observer.observe(containerRef.current);
+        }
       } catch {
         if (!cancelled) setFailed(true);
       }
@@ -56,11 +68,15 @@ export function LottieSticker({ src, size = 60, fallback = '🌸' }) {
 
     return () => {
       cancelled = true;
+      observer?.disconnect?.();
       anim?.destroy?.();
     };
   }, [src]);
 
   if (failed) {
+    if (React.isValidElement(fallback)) {
+      return fallback;
+    }
     return (
       <div
         style={{
@@ -81,13 +97,29 @@ export function LottieSticker({ src, size = 60, fallback = '🌸' }) {
 }
 
 /**
- * Renders any single Telegram Sticker (static WebP, video WebM, or animated TGS Lottie)
+ * Renders any single Telegram Sticker (static WebP, video WebM, or animated TGS Lottie).
+ * Accepts either a public `fileId` (for badge emblems) or an explicit signed `src` URL (for private chat stickers).
  */
-export function TgStickerMedia({ fileId, format = 'webp', size = 60, emoji = '🌸', previewOnly = false }) {
+export function TgStickerMedia({
+  fileId = '',
+  src: explicitSrc = '',
+  format = 'webp',
+  size = 60,
+  emoji = '🌸',
+  fallback = null,
+  previewOnly = false,
+}) {
   const [failed, setFailed] = useState(false);
-  const src = `/api/sticker/${encodeURIComponent(fileId)}`;
+  const src = explicitSrc || (fileId ? `/api/sticker/${encodeURIComponent(fileId)}` : '');
 
-  if (!fileId || failed) {
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  if (!src || failed) {
+    if (fallback !== null) {
+      return fallback;
+    }
     return (
       <div
         style={{
@@ -105,7 +137,7 @@ export function TgStickerMedia({ fileId, format = 'webp', size = 60, emoji = '�
   }
 
   if (format === 'tgs') {
-    return <LottieSticker src={src} size={size} fallback={emoji || '✨'} />;
+    return <LottieSticker src={src} size={size} fallback={fallback !== null ? fallback : emoji || '✨'} />;
   }
 
   if (format === 'webm') {
@@ -143,6 +175,7 @@ export function TicketEmblem({ emblem, size = 62 }) {
     return (
       <TgStickerMedia
         fileId={emblem.fileId}
+        src={emblem.fullPreviewUrl || emblem.previewUrl || ''}
         format={emblem.format || 'webp'}
         emoji={emblem.emoji || '🌸'}
         size={size}

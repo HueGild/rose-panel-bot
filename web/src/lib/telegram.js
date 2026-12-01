@@ -1,13 +1,20 @@
 // Telegram WebApp SDK helpers (gracefully works in both Telegram Mini App and browser preview)
 
+import { DEFAULT_THEME_PRESET, getThemeChromeBg } from './themes.js';
+
 export function getTelegramWebApp() {
   return typeof window !== 'undefined' ? window.Telegram?.WebApp || null : null;
 }
 
-export function syncTelegramChrome(theme = 'light') {
+export function syncTelegramChrome(theme = 'light', themePreset = DEFAULT_THEME_PRESET) {
+  const bg = getThemeChromeBg(theme, themePreset);
+  if (typeof document !== 'undefined') {
+    document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => {
+      meta.setAttribute('content', bg);
+    });
+  }
   const tg = getTelegramWebApp();
   if (!tg) return;
-  const bg = theme === 'dark' ? '#141012' : '#faf4f5';
   try {
     tg.setHeaderColor?.(bg);
     tg.setBackgroundColor?.(bg);
@@ -17,13 +24,13 @@ export function syncTelegramChrome(theme = 'light') {
   }
 }
 
-export function initTelegramWebApp() {
+export function initTelegramWebApp(themePreset = DEFAULT_THEME_PRESET) {
   const tg = getTelegramWebApp();
   if (!tg) return null;
   try {
     tg.ready();
     tg.expand();
-    syncTelegramChrome(getTelegramColorScheme());
+    syncTelegramChrome(getTelegramColorScheme(), themePreset);
   } catch {
     // Ignore outside Telegram
   }
@@ -34,6 +41,11 @@ export function getTelegramUserId() {
   const tg = getTelegramWebApp();
   const id = tg?.initDataUnsafe?.user?.id;
   return id ? String(id) : '';
+}
+
+export function getTelegramLanguageCode() {
+  const tg = getTelegramWebApp();
+  return String(tg?.initDataUnsafe?.user?.language_code || '').trim();
 }
 
 export function getTelegramInitData() {
@@ -61,16 +73,102 @@ export function getLaunchTarget() {
     return { tab: 'visitors', visitorId: startParam.slice('visitor_'.length), settings: '' };
   }
   if (startParam.startsWith('settings_')) {
-    return { tab: 'profile', visitorId: '', settings: startParam.slice('settings_'.length) };
+    return { tab: '', visitorId: '', settings: startParam.slice('settings_'.length) };
   }
   if (startParam === 'visitors') return { tab: 'visitors', visitorId: '', settings: '' };
   if (startParam === 'probe') return { tab: 'probe', visitorId: '', settings: '' };
   if (startParam === 'sites') return { tab: 'sites', visitorId: '', settings: '' };
+  if (startParam === 'profile') return { tab: 'profile', visitorId: '', settings: '' };
+  if (startParam === 'leaderboard') return { tab: 'leaderboard', visitorId: '', settings: '' };
 
-  const tab = params.get('tab') || 'profile';
+  const queryTab = params.get('tab') || '';
   const visitorId = params.get('uid') || '';
   const settings = params.get('settings') || '';
-  return { tab, visitorId, settings };
+  if (queryTab) {
+    return { tab: queryTab, visitorId, settings };
+  }
+  // Share-poster QR code always opens the personal card regardless of custom navOrder
+  if (startParam === 'src_poster' || params.get('src') === 'poster') {
+    return { tab: 'profile', visitorId, settings };
+  }
+  return { tab: '', visitorId, settings };
+}
+
+const SOURCE_PARAM_RE = /^[a-z0-9_]{1,24}$/;
+
+export const BUILTIN_SOURCE_LABELS = {
+  poster: '分享海报',
+  link: '名片链接',
+  site: '个人小站',
+  channel: '频道',
+};
+
+export const BUILTIN_SOURCE_LABELS_EN = {
+  poster: 'Share Poster',
+  link: 'Card Link',
+  site: 'Personal Site',
+  channel: 'Channel',
+};
+
+export function normalizeSourceParam(raw) {
+  if (typeof raw !== 'string') return '';
+  const stripped = raw.startsWith('src_') ? raw.slice(4) : raw;
+  return SOURCE_PARAM_RE.test(stripped) ? stripped : '';
+}
+
+export function formatSourceLabel(source, lang = 'zh') {
+  const raw = String(source || '').trim();
+  const unknown = lang === 'en' ? 'Unknown' : '未知';
+  if (!raw) return unknown;
+  const stripped = raw.startsWith('src_') ? raw.slice(4) : raw;
+  if (!stripped) return unknown;
+  if (lang === 'en') {
+    return BUILTIN_SOURCE_LABELS_EN[stripped] || stripped;
+  }
+  return BUILTIN_SOURCE_LABELS[stripped] || stripped;
+}
+
+/**
+ * Appends a source attribution parameter to a bot/app/web link without clobbering existing query params.
+ *   kind === 'bot' -> ?start=src_<x>
+ *   kind === 'app' -> ?startapp=src_<x>
+ *   kind === 'web' -> ?src=<x>
+ */
+export function buildSourceLink(base, source, kind = 'web') {
+  const cleanBase = String(base || '').trim();
+  if (!cleanBase) return '';
+  const normalized = normalizeSourceParam(source);
+  if (!normalized) return cleanBase;
+  const hashIdx = cleanBase.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? cleanBase.slice(0, hashIdx) : cleanBase;
+  const hashPart = hashIdx >= 0 ? cleanBase.slice(hashIdx) : '';
+  const sep = beforeHash.includes('?') ? '&' : '?';
+  if (kind === 'bot') {
+    return `${beforeHash}${sep}start=src_${normalized}${hashPart}`;
+  }
+  if (kind === 'app') {
+    return `${beforeHash}${sep}startapp=src_${normalized}${hashPart}`;
+  }
+  return `${beforeHash}${sep}src=${normalized}${hashPart}`;
+}
+
+/**
+ * Reads the referral source channel from Telegram `start_param` (`src_<x>`) or URL query (`?src=<x>`).
+ * Strictly requires `src_` prefix in `start_param` so existing Mini App params are never affected.
+ */
+export function getLaunchSource() {
+  const tg = getTelegramWebApp();
+  const startParam = String(tg?.initDataUnsafe?.start_param || '');
+  if (startParam.startsWith('src_')) {
+    const fromStart = normalizeSourceParam(startParam);
+    if (fromStart) return fromStart;
+  }
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = normalizeSourceParam(params.get('src') || '');
+    if (fromQuery) return fromQuery;
+  }
+  return '';
 }
 
 export function haptic(type = 'light') {

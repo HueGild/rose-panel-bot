@@ -7,21 +7,39 @@
 
 import {
   assessIncomingRisk,
+  assessProbationRisk,
   checkCasBlacklist,
+  formatProbationReasons,
   recordBlockedSpam,
 } from './antispam.js';
 import { isUserAdmin, parseAdminIds } from './auth.js';
 import { getLeaderboard, getMemberTicket, performCheckin } from './checkin.js';
 import {
+  MAX_MUSIC_TRACKS,
   clearBoundSupergroupId,
   loadPanelConfig,
+  normalizeMusicSourceUrl,
+  removeMusicTrack,
   resolveSupergroupId,
   safeGetJSON,
   safePutJSON,
   saveBoundSupergroupId,
   savePanelConfig,
+  upsertMusicTrack,
 } from './config.js';
 import {
+  clearOwnerUnreachable,
+  deliverVisitorMessage,
+  getOwnerChatId,
+  lookupDmMessageEntry,
+  lookupDmMessageMap,
+  previewTextOfMessage,
+  resolveInboxMode,
+  saveDmMessageMap,
+} from './inbox.js';
+import {
+  MAX_WALLPAPER_BYTES,
+  WEBHOOK_ALLOWED_UPDATES,
   buildPanelButton,
   escapeHtml,
   normalizeStickerObject,
@@ -30,13 +48,71 @@ import {
   tgCallForm,
 } from './telegram.js';
 import {
+  addPendingReviewMessage,
   applyVisitorAction,
+  attachTopicMirror,
+  clearPendingReviewMessages,
+  filterFreshPendingReview,
+  findLatestVisitorTopicMessage,
   formatDisplayName,
+  formatSourceLabel,
   getVisitorDetail,
+  invalidateVisitorSummaryCache,
+  markVisitorRead,
+  normalizeSourceParam,
   recallAdminVisitorMessage,
   recordVisitorExchange,
+  rememberPendingSource,
+  updateVisitorMessageReaction,
   upsertVisitorProfile,
 } from './visitors.js';
+import { TOPIC_MSG_MAP_PREFIX, TOPIC_MSG_MAP_TTL_SECONDS, getStore } from './store/index.js';
+import { claimInIsolate, generateCurveChallenge } from './curveCaptcha.js';
+
+export { TOPIC_MSG_MAP_PREFIX, TOPIC_MSG_MAP_TTL_SECONDS };
+export const WEBHOOK_UPDATES_REV_KEY = 'webhook:updates_rev';
+
+/**
+ * Single source of truth for Telegram Bot command menus across /setup, config sync, and /bind.
+ * Redundant aliases (/me) and infrequent moderation commands (/reset, /open, /unbind) stay
+ * callable as commands without cluttering the slash-command picker.
+ */
+export function buildBotCommandSets(cfg = {}) {
+  const enableCheckin = Boolean(cfg?.community?.enableCheckin);
+  const privateCommands = [
+    { command: 'start', description: '开始联系主人 / 人机验证' },
+    { command: 'panel', description: '打开个人面板小程序' },
+  ];
+  const groupCommands = [{ command: 'panel', description: '打开个人面板小程序' }];
+  if (enableCheckin) {
+    privateCommands.push({ command: 'checkin', description: '每日签到领积分' });
+    groupCommands.push(
+      { command: 'checkin', description: '群内每日签到领积分' },
+      { command: 'rank', description: '查看群积分排行榜' }
+    );
+  }
+  const adminPrivateCommands = [
+    ...privateCommands,
+    { command: 'set', description: '设动态贴纸徽章（跟贴纸链接或直接发贴纸）' },
+    { command: 'setbg', description: '设面板背景壁纸（回复图片或直接发图）' },
+    { command: 'add', description: '添加表情包看图验证题（发贴纸再贴题目）' },
+    { command: 'resetbadge', description: '恢复默认玫瑰票根徽章' },
+    { command: 'cancel', description: '取消当前录入' },
+  ];
+  const supergroupAdminCommands = [
+    { command: 'info', description: '查看当前话题访客资料与媒体统计' },
+    { command: 'del', description: '撤回发给访客的上一条或引用消息' },
+    { command: 'ban', description: '拉黑当前话题访客' },
+    { command: 'unban', description: '解除拉黑' },
+    { command: 'trust', description: '设为永久信任（免验证）' },
+    { command: 'close', description: '结束当前对话' },
+    { command: 'panel', description: '打开个人面板小程序' },
+  ];
+  return { privateCommands, groupCommands, adminPrivateCommands, supergroupAdminCommands };
+}
+export const WEBHOOK_UPDATES_REV = '1';
+export const VISITOR_REACTION_LIMIT_PER_MIN = 10;
+export const PROBATION_NOTIFY_COOLDOWN_SECONDS = 600;
 
 const LOCAL_QUESTIONS = [
   { q: '冰融化后会变成什么？', ok: '水', bad: ['石头', '木头', '火'] },
@@ -114,10 +190,11 @@ const HONEYPOT_BUTTON_TEXT = '🚫 防脚本陷阱 · 点此直接锁定';
  * Generates an inline-button anti-spam challenge for either `emoji` (odd-one-out / semantic pick, 3x3)
  * or `quiz` (local commonsense 2x2).
  */
-export function generateInlineChallenge(mode = 'emoji', verifyId = 'test', enableHoneypot = true) {
+export function generateInlineChallenge(mode = 'emoji', verifyId = 'test', enableHoneypot = true, step = 0) {
+  const stepSuffix = Number(step) > 0 ? `:${Math.trunc(Number(step))}` : '';
   const withTrap = (rows) =>
     enableHoneypot
-      ? [...rows, [{ text: HONEYPOT_BUTTON_TEXT, callback_data: `v:${verifyId}:trap` }]]
+      ? [...rows, [{ text: HONEYPOT_BUTTON_TEXT, callback_data: `v:${verifyId}:trap${stepSuffix}` }]]
       : rows;
 
   if (mode === 'quiz') {
@@ -125,8 +202,8 @@ export function generateInlineChallenge(mode = 'emoji', verifyId = 'test', enabl
     const options = shuffle([q.ok, ...q.bad]);
     const correctIndex = options.indexOf(q.ok);
     const keyboard = withTrap([
-      options.slice(0, 2).map((opt, idx) => ({ text: opt, callback_data: `v:${verifyId}:${idx}` })),
-      options.slice(2, 4).map((opt, idx) => ({ text: opt, callback_data: `v:${verifyId}:${idx + 2}` })),
+      options.slice(0, 2).map((opt, idx) => ({ text: opt, callback_data: `v:${verifyId}:${idx}${stepSuffix}` })),
+      options.slice(2, 4).map((opt, idx) => ({ text: opt, callback_data: `v:${verifyId}:${idx + 2}${stepSuffix}` })),
     ]);
     return {
       correctIndex,
@@ -145,7 +222,7 @@ export function generateInlineChallenge(mode = 'emoji', verifyId = 'test', enabl
       [0, 3, 6].map((rowStart) =>
         cells.slice(rowStart, rowStart + 3).map((icon, offset) => ({
           text: icon,
-          callback_data: `v:${verifyId}:${rowStart + offset}`,
+          callback_data: `v:${verifyId}:${rowStart + offset}${stepSuffix}`,
         }))
       )
     );
@@ -163,7 +240,7 @@ export function generateInlineChallenge(mode = 'emoji', verifyId = 'test', enabl
     [0, 3, 6].map((rowStart) =>
       picked.slice(rowStart, rowStart + 3).map((item, offset) => ({
         text: item.icon,
-        callback_data: `v:${verifyId}:${rowStart + offset}`,
+        callback_data: `v:${verifyId}:${rowStart + offset}${stepSuffix}`,
       }))
     )
   );
@@ -214,7 +291,8 @@ export function generateStickerChallenge(
   stickerChallenges = [],
   verifyId = 'test',
   enableHoneypot = true,
-  excludeId = ''
+  excludeId = '',
+  step = 0
 ) {
   const valid = (stickerChallenges || []).filter(
     (c) => c?.fileId && c?.question && c?.answer && Array.isArray(c.wrong) && c.wrong.length > 0
@@ -225,18 +303,19 @@ export function generateStickerChallenge(
   const chosen = pool[randomInt(pool.length)] || valid[0];
   const options = shuffle([chosen.answer, ...chosen.wrong.slice(0, 3)]);
   const correctIndex = options.indexOf(chosen.answer);
+  const stepSuffix = Number(step) > 0 ? `:${Math.trunc(Number(step))}` : '';
 
   const rows = [];
   for (let i = 0; i < options.length; i += 2) {
     rows.push(
       options.slice(i, i + 2).map((opt, offset) => ({
         text: opt,
-        callback_data: `v:${verifyId}:${i + offset}`,
+        callback_data: `v:${verifyId}:${i + offset}${stepSuffix}`,
       }))
     );
   }
   if (enableHoneypot) {
-    rows.push([{ text: HONEYPOT_BUTTON_TEXT, callback_data: `v:${verifyId}:trap` }]);
+    rows.push([{ text: HONEYPOT_BUTTON_TEXT, callback_data: `v:${verifyId}:trap${stepSuffix}` }]);
   }
 
   return {
@@ -257,17 +336,6 @@ function extractCommand(text = '') {
   return { cmd: cmdPart.toLowerCase(), mention: (mention || '').toLowerCase(), args };
 }
 
-function previewTextOfMessage(msg) {
-  if (msg.text) return msg.text.slice(0, 100);
-  if (msg.caption) return msg.caption.slice(0, 100);
-  if (msg.photo) return '[图片]';
-  if (msg.video) return '[视频]';
-  if (msg.voice) return '[语音]';
-  if (msg.sticker) return `[贴纸 ${msg.sticker.emoji || ''}]`.trim();
-  if (msg.document) return `[文件 ${msg.document.file_name || ''}]`.trim();
-  return '[消息]';
-}
-
 function serializePendingMessage(msg) {
   return {
     chatId: msg.chat.id,
@@ -282,7 +350,7 @@ function serializePendingMessage(msg) {
   };
 }
 
-function buildVisitorCardText(detail) {
+export function buildVisitorCardText(detail, { linkName = true } = {}) {
   const statusMap = {
     banned: '🚫 已拉黑',
     trusted: '⭐ 永久信任',
@@ -291,9 +359,10 @@ function buildVisitorCardText(detail) {
     pending: '⏳ 待验证',
   };
   const safeUid = /^\d+$/.test(String(detail.userId || '')) ? String(detail.userId) : '';
-  const displayNameHtml = safeUid
-    ? `<a href="tg://user?id=${safeUid}"><b>${escapeHtml(detail.displayName)}</b></a>`
-    : `<b>${escapeHtml(detail.displayName)}</b>`;
+  const displayNameHtml =
+    linkName && safeUid
+      ? `<a href="tg://user?id=${safeUid}"><b>${escapeHtml(detail.displayName)}</b></a>`
+      : `<b>${escapeHtml(detail.displayName)}</b>`;
   const lines = [
     `👤 <b>访客资料卡</b>`,
     `━━━━━━━━━━━━━━━━`,
@@ -304,6 +373,9 @@ function buildVisitorCardText(detail) {
     `• 聊天统计：共 <b>${detail.msg_count || 0}</b> 条（对方 ${detail.visitor_msg_count || 0} · 我 ${detail.admin_msg_count || 0}）`,
     `• 归档媒体：🖼️ ${detail.photo_count || 0} 图 · 🔗 ${detail.link_count || 0} 链`,
   ];
+  if (detail.source) {
+    lines.push(`• 来源：${escapeHtml(formatSourceLabel(detail.source))}`);
+  }
   if (detail.note) {
     lines.push(`• 备注：${escapeHtml(detail.note)}`);
   }
@@ -354,7 +426,9 @@ async function fetchVisitorAvatarFileId(env, userId) {
 
 async function sendVisitorCardMessage(env, chatId, threadId, requestOrigin, detail, config = null) {
   const text = buildVisitorCardText(detail);
-  const replyMarkup = buildVisitorModerationKeyboard(env, requestOrigin, detail);
+  const isGroup = threadId !== null && threadId !== undefined;
+  const threadPart = isGroup ? { message_thread_id: threadId } : {};
+  const replyMarkup = buildVisitorModerationKeyboard(env, requestOrigin, detail, { isGroup });
   const cfg = config || (await loadPanelConfig(env));
   const wantPhoto = Boolean(cfg?.pmBot?.showVisitorAvatarInCard);
 
@@ -365,7 +439,7 @@ async function sendVisitorCardMessage(env, chatId, threadId, requestOrigin, deta
       try {
         return await tgCall(env, 'sendPhoto', {
           chat_id: chatId,
-          message_thread_id: threadId,
+          ...threadPart,
           photo: fileId,
           caption,
           parse_mode: 'HTML',
@@ -377,21 +451,46 @@ async function sendVisitorCardMessage(env, chatId, threadId, requestOrigin, deta
     }
   }
 
-  return tgCall(env, 'sendMessage', {
-    chat_id: chatId,
-    message_thread_id: threadId,
-    text,
-    parse_mode: 'HTML',
-    reply_markup: replyMarkup,
-  });
+  try {
+    return await tgCall(env, 'sendMessage', {
+      chat_id: chatId,
+      ...threadPart,
+      text,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+    });
+  } catch (err) {
+    // Only fall back to plain-name card on Telegram 400 entity/mention/privacy rejections
+    // (never resend on timeout, 429, 5xx, or `thread not found` so we never duplicate cards).
+    const isMentionOrEntityError =
+      Number(err?.code) === 400 &&
+      /can't parse entities|entity|mention|user_privacy|privacy_restricted|user_id_invalid|user not found|peer_id_invalid/i.test(
+        String(err?.message || '')
+      );
+    const fallbackText = isMentionOrEntityError ? buildVisitorCardText(detail, { linkName: false }) : text;
+    if (isMentionOrEntityError && fallbackText !== text) {
+      return tgCall(env, 'sendMessage', {
+        chat_id: chatId,
+        ...threadPart,
+        text: fallbackText,
+        parse_mode: 'HTML',
+        reply_markup: replyMarkup,
+      });
+    }
+    throw err;
+  }
 }
 
-function buildVisitorModerationKeyboard(env, requestOrigin, detail) {
+function buildVisitorModerationKeyboard(env, requestOrigin, detail, { isGroup = true } = {}) {
   const uid = detail.userId;
-  const profileBtn = buildPanelButton(env, requestOrigin, '🎫 查看完整资料卡 / 管理面板', {
-    isGroup: true,
-    startParam: `visitor_${uid}`,
-  });
+  const profileBtn = buildPanelButton(
+    env,
+    requestOrigin,
+    '🎫 查看完整资料卡 / 管理面板',
+    isGroup
+      ? { isGroup: true, startParam: `visitor_${uid}` }
+      : { isGroup: false, query: `tab=visitors&uid=${encodeURIComponent(uid)}` }
+  );
 
   const row2 = [
     detail.isBanned
@@ -408,12 +507,14 @@ function buildVisitorModerationKeyboard(env, requestOrigin, detail) {
   return { inline_keyboard: [[profileBtn], row2] };
 }
 
-async function checkRateLimit(env, key, limit = 40, windowSec = 60) {
-  if (!env.TOPIC_MAP) return true;
-  const count = Number((await env.TOPIC_MAP.get(key)) || 0);
-  if (count >= limit) return false;
-  await env.TOPIC_MAP.put(key, String(count + 1), { expirationTtl: windowSec });
-  return true;
+export async function checkRateLimit(env, key, limit = 40, windowSec = 60, nowMs = Date.now()) {
+  if (!env?.DB && !env?.TOPIC_MAP) return true;
+  try {
+    return await getStore(env).checkRateLimit(key, limit, windowSec, nowMs);
+  } catch {
+    // Fail-open on transient D1/KV errors so rate-limit outages never silently drop visitor messages
+    return true;
+  }
 }
 
 async function extractStickersFromMessage(env, msg) {
@@ -456,6 +557,96 @@ async function extractStickersFromMessage(env, msg) {
   }
 
   return null;
+}
+
+const ALLOWED_WALLPAPER_DOC_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/avif']);
+
+function extractWallpaperFromMessage(msg) {
+  const candidates = [msg, msg?.reply_to_message].filter(Boolean);
+  for (const target of candidates) {
+    if (Array.isArray(target.photo) && target.photo.length > 0) {
+      const largest = target.photo[target.photo.length - 1];
+      if (largest?.file_id) {
+        return {
+          fileId: String(largest.file_id),
+          fileSize: Number(largest.file_size || 0),
+          isPhoto: true,
+        };
+      }
+    }
+    if (target.animation || target.video || target.sticker) {
+      return {
+        error: '壁纸暂不支持动图 / 视频 / 贴纸，请发送静态图片（推荐直接发照片，或 ≤ 8 MB 的 JPG/PNG/WebP/AVIF 原图）。',
+      };
+    }
+    if (target.document?.file_id) {
+      const mime = String(target.document.mime_type || '').toLowerCase().trim();
+      const fileName = String(target.document.file_name || '').toLowerCase();
+      const validExt = /\.(?:jpe?g|png|webp|avif)$/i.test(fileName);
+      if (!ALLOWED_WALLPAPER_DOC_MIMES.has(mime) && !(mime === '' && validExt)) {
+        return {
+          error: '仅支持静态图片格式（JPG / PNG / WebP / AVIF），不支持动图、SVG 或其他文件。',
+        };
+      }
+      const size = Number(target.document.file_size || 0);
+      if (size > MAX_WALLPAPER_BYTES) {
+        return {
+          error: '图片文件超过 8 MB（手机端解码超大 5K 原图易发热掉帧）。建议直接以普通「照片」方式发送，或压缩为 2K WebP 后再发。',
+        };
+      }
+      return {
+        fileId: String(target.document.file_id),
+        fileSize: size,
+        isPhoto: false,
+      };
+    }
+  }
+  return null;
+}
+
+async function applyCapturedWallpaper(env, requestOrigin, chatId, captured, config) {
+  const updatedAt = Date.now();
+  const randId = `wp_${Math.floor(Math.random() * 0xffffffff)
+    .toString(16)
+    .padStart(8, '0')}`;
+  const existingFiles = Array.isArray(config?.ui?.wallpaper?.files) ? config.ui.wallpaper.files : [];
+  const nextFiles = [
+    { id: randId, fileId: captured.fileId, updatedAt },
+    ...existingFiles.filter((f) => f?.fileId && f.fileId !== captured.fileId),
+  ].slice(0, 12);
+
+  const saved = await savePanelConfig(
+    env,
+    {
+      ui: {
+        wallpaper: {
+          mode: 'telegram',
+          fileId: captured.fileId,
+          files: nextFiles,
+          updatedAt,
+        },
+      },
+    },
+    { allowServerWallpaper: true }
+  );
+  const count = saved.ui?.wallpaper?.files?.length || 1;
+  const scopeLabel = saved.ui?.wallpaper?.scope === 'all' ? '全站页面' : '仅探针页（首屏零拖慢）';
+  const galleryHint =
+    count > 1
+      ? `\n• 壁纸图库：共 <b>${count} 张</b>（每次打开自动随机轮换，发 <code>/setbg clear</code> 可清空）`
+      : `\n• 💡 再发 <code>/setbg</code> 可继续追加多张壁纸（最多 12 张，自动随机轮换）`;
+  const sizeHint =
+    !captured.isPhoto && captured.fileSize > 4 * 1024 * 1024
+      ? '\n\n💡 <i>提示：这张原图体积较大，若在手机端觉得加载偏慢，可改用普通「照片」发送或转成 2K WebP。</i>'
+      : '';
+  await tgCall(env, 'sendMessage', {
+    chat_id: chatId,
+    text: `🖼️ <b>自定义壁纸已生效！</b>\n\n• 当前范围：<b>${scopeLabel}</b>${galleryHint}\n• 可在小程序 <b>⚙️ 设置 → 名片与外观</b> 中切换全站/仅探针，或微调模糊度与遮罩浓度。${sizeHint}`,
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [[buildPanelButton(env, requestOrigin, '⚙️ 打开设置微调壁纸', { isGroup: false, query: 'settings=profile' })]],
+    },
+  });
 }
 
 async function applyCapturedStickersAsBadge(env, requestOrigin, chatId, captured, config) {
@@ -510,10 +701,15 @@ async function ensureVisitorTopic(env, requestOrigin, tgUser, preview = '') {
   }
 
   const uid = String(tgUser.id);
-  const existing = await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null);
+  const existing = await getStore(env).getVisitor(uid);
 
   if (existing?.thread_id) {
-    await env.TOPIC_MAP.put(`thread:${existing.thread_id}`, uid);
+    // Avoid rewriting `thread:{id}` on every incoming message (saves 1 KV write per visitor PM)
+    const threadKey = `thread:${existing.thread_id}`;
+    const mappedUid = await env.TOPIC_MAP.get(threadKey);
+    if (mappedUid !== uid) {
+      await env.TOPIC_MAP.put(threadKey, uid);
+    }
     return { threadId: existing.thread_id, isNew: false };
   }
 
@@ -526,14 +722,14 @@ async function ensureVisitorTopic(env, requestOrigin, tgUser, preview = '') {
   });
 
   const threadId = created.result.message_thread_id;
-  await upsertVisitorProfile(env, tgUser, {
+  const savedProfile = await upsertVisitorProfile(env, tgUser, {
     threadId,
     closed: false,
     lastPreview: preview,
   });
   await env.TOPIC_MAP.put(`thread:${threadId}`, uid);
 
-  const detail = await getVisitorDetail(env, uid, supergroupId);
+  const detail = await getVisitorDetail(env, uid, supergroupId, savedProfile || undefined);
   if (detail) {
     await sendVisitorCardMessage(env, supergroupId, threadId, requestOrigin, detail);
   }
@@ -568,18 +764,18 @@ export function matchKeywordReply(text, rules = []) {
   return null;
 }
 
-async function forwardMessageToTopic(env, requestOrigin, msg) {
+async function forwardMessageToTopic(env, requestOrigin, msg, knownPreview = undefined) {
   const supergroupId = await resolveSupergroupId(env);
   if (!supergroupId) return null;
 
   const user = msg.from;
   const uid = String(user.id);
-  const preview = previewTextOfMessage(msg);
-  await upsertVisitorProfile(env, user, { incrementMsg: false, lastPreview: preview });
+  const preview = knownPreview !== undefined ? knownPreview : previewTextOfMessage(msg);
 
   let { threadId } = await ensureVisitorTopic(env, requestOrigin, user, preview);
+  let copied = null;
   try {
-    await tgCall(env, 'copyMessage', {
+    copied = await tgCall(env, 'copyMessage', {
       chat_id: supergroupId,
       message_thread_id: threadId,
       from_chat_id: msg.chat.id,
@@ -587,12 +783,13 @@ async function forwardMessageToTopic(env, requestOrigin, msg) {
     });
   } catch (err) {
     if (/thread not found|topic_deleted|message thread not found/i.test(String(err.message))) {
-      const rec = (await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, {})) || {};
+      const store = getStore(env);
+      const rec = (await store.getVisitor(uid)) || { userId: uid };
       delete rec.thread_id;
-      await safePutJSON(env.TOPIC_MAP, `user:${uid}`, rec);
+      await store.putVisitor(uid, rec);
       await env.TOPIC_MAP.delete(`thread:${threadId}`);
       ({ threadId } = await ensureVisitorTopic(env, requestOrigin, user, preview));
-      await tgCall(env, 'copyMessage', {
+      copied = await tgCall(env, 'copyMessage', {
         chat_id: supergroupId,
         message_thread_id: threadId,
         from_chat_id: msg.chat.id,
@@ -603,14 +800,15 @@ async function forwardMessageToTopic(env, requestOrigin, msg) {
     }
   }
 
-  await recordVisitorExchange(env, uid, msg, {
-    sender: 'visitor',
-    pmMessageId: msg.message_id,
-    incrementCount: true,
-    preview,
-  }).catch(() => {});
+  const topicMsgId = copied?.result?.message_id || null;
+  const visitorPmId = Number(msg?.message_id);
+  if (topicMsgId && (env.TOPIC_MAP || env.DB) && Number.isInteger(visitorPmId) && visitorPmId > 0) {
+    // Reverse lookup for topic reactions (`message_reaction` does not carry `message_thread_id`).
+    // Only visitor copies are written here; admin replies & panel mirrors are intentionally excluded.
+    await getStore(env).putTopicMap(supergroupId, topicMsgId, uid, visitorPmId).catch(() => {});
+  }
 
-  return { supergroupId, threadId };
+  return { supergroupId, threadId, topicMsgId };
 }
 
 async function processVisitorMessage(env, requestOrigin, msg, config = null) {
@@ -622,11 +820,13 @@ async function processVisitorMessage(env, requestOrigin, msg, config = null) {
   const msgText = String(msg.keywordText ?? (msg.text || msg.caption || '')).trim();
   const matched = msgText ? matchKeywordReply(msgText, pmBot.keywordReplies) : null;
 
-  // 1. Keyword rule matched -> send tailored reply (and optionally forward to admin topic)
+  // 1. Keyword rule matched -> send tailored reply (and optionally deliver to admin inbox)
   if (matched) {
-    let forwarded = null;
+    let delivered = null;
     if (matched.rule.forwardToAdmin !== false) {
-      forwarded = await forwardMessageToTopic(env, requestOrigin, msg);
+      delivered = await deliverVisitorMessage(env, requestOrigin, msg, {
+        forwardToTopic: forwardMessageToTopic,
+      });
     }
     await tgCall(env, 'sendMessage', {
       chat_id: msg.chat.id,
@@ -635,24 +835,44 @@ async function processVisitorMessage(env, requestOrigin, msg, config = null) {
       text: matched.rule.reply,
     }).catch(() => {});
 
-    if (forwarded?.supergroupId && forwarded?.threadId) {
+    if (delivered?.mode === 'topic' && delivered.supergroupId && delivered.threadId) {
       await tgCall(env, 'sendMessage', {
-        chat_id: forwarded.supergroupId,
-        message_thread_id: forwarded.threadId,
+        chat_id: delivered.supergroupId,
+        message_thread_id: delivered.threadId,
         text: `🤖 <i>已触发关键词自动回复（${escapeHtml(matched.matchedKeyword)}）</i>`,
         parse_mode: 'HTML',
         disable_notification: true,
       }).catch(() => {});
+    } else if (delivered?.mode === 'dm' && delivered.delivered && delivered.ownerChatId) {
+      const sentNote = await tgCall(env, 'sendMessage', {
+        chat_id: delivered.ownerChatId,
+        text: `🤖 <i>已触发关键词自动回复（${escapeHtml(matched.matchedKeyword)}）</i>`,
+        parse_mode: 'HTML',
+        disable_notification: true,
+      }).catch(() => null);
+      if (sentNote?.result?.message_id && msg.from?.id) {
+        await saveDmMessageMap(env, sentNote.result.message_id, String(msg.from.id)).catch(() => {});
+      }
     }
     return;
   }
 
-  // 2. Normal visitor message -> forward to admin topic
-  await forwardMessageToTopic(env, requestOrigin, msg);
+  // 2. Normal visitor message -> deliver to active inbox (topic or owner DM)
+  await deliverVisitorMessage(env, requestOrigin, msg, {
+    forwardToTopic: forwardMessageToTopic,
+  });
 
-  // 3. Optional general auto-reply with per-visitor KV cooldown (prevents spamming repeated receipts)
-  const autoText = String(pmBot.autoReplyText || '').trim();
-  if (pmBot.autoReplyEnabled && autoText && msg.from?.id) {
+  // 3. Optional auto-reply with per-visitor KV cooldown (prevents spamming repeated receipts)
+  // Temporary scene status auto-reply takes precedence when enabled, leaving permanent Settings auto-reply untouched.
+  const statusAutoText = String(pmBot.statusAutoReplyText || '').trim();
+  const generalAutoText = String(pmBot.autoReplyText || '').trim();
+  const autoText =
+    pmBot.statusAutoReplyEnabled && statusAutoText
+      ? statusAutoText
+      : pmBot.autoReplyEnabled && generalAutoText
+        ? generalAutoText
+        : '';
+  if (autoText && msg.from?.id) {
     const uid = String(msg.from.id);
     const cdKey = `autoreply_cd:${uid}`;
     const inCooldown = env.TOPIC_MAP ? await env.TOPIC_MAP.get(cdKey) : null;
@@ -671,55 +891,363 @@ async function processVisitorMessage(env, requestOrigin, msg, config = null) {
   }
 }
 
-async function flushPendingMessages(env, requestOrigin, state, config = null) {
-  const pending = Array.isArray(state.pending) ? state.pending : [];
+const REVIEW_LINK_SPLIT_RE =
+  /((?:https?:\/\/|t\.me\/|telegram\.me\/|wa\.me\/)[^\s<>"'`\u4e00-\u9fa5，。！？；：】）)]+|\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:com|net|org|io|co|me|cc|tv|xyz|top|vip|shop|app|dev|cn|hk|tw|jp|uk|de|ru|ai|gg|ly|to|la|info|biz|site|online|club|pro|link|click)(?:\/[^\s<>"'`\u4e00-\u9fa5，。！？；：】）)]*)?)/gi;
+
+function buildReviewPreview(msg = {}) {
+  const text = String(msg.text || msg.caption || '').trim();
+  if (text) return text.slice(0, 300);
+  if (msg.photo) return '[图片]';
+  if (msg.video) return '[视频]';
+  if (msg.voice) return '[语音]';
+  if (msg.animation) return '[动画]';
+  if (msg.sticker) return `[贴纸 ${msg.sticker.emoji || ''}]`.trim();
+  if (msg.document) return `[文件 ${msg.document.file_name || ''}]`.trim();
+  return '[消息]';
+}
+
+export function formatSafeReviewPreviewHtml(preview = '') {
+  const input = String(preview || '');
+  if (!input) return '';
+  let out = '';
+  let lastIndex = 0;
+  REVIEW_LINK_SPLIT_RE.lastIndex = 0;
+  let m;
+  while ((m = REVIEW_LINK_SPLIT_RE.exec(input)) !== null) {
+    if (m.index > lastIndex) {
+      out += escapeHtml(input.slice(lastIndex, m.index));
+    }
+    out += `<code>${escapeHtml(m[0])}</code>`;
+    lastIndex = m.index + m[0].length;
+  }
+  if (lastIndex < input.length) {
+    out += escapeHtml(input.slice(lastIndex));
+  }
+  return out;
+}
+
+/**
+ * Starts the new-visitor probation window when a visitor passes human verification.
+ * Admins, permanently trusted visitors, and disabled probation are skipped.
+ */
+export async function startVisitorProbation(env, userId, config = null, options = {}) {
+  if (!env?.TOPIC_MAP) return null;
+  const uid = String(userId || '').trim();
+  if (!/^\d+$/.test(uid)) return null;
   const cfg = config || (await loadPanelConfig(env));
+  const prob = cfg?.pmBot?.probation;
+  if (prob?.enabled === false) return null;
+  if (await isUserAdmin(env, uid, tgCall)) return null;
+  const prevVerified =
+    options.prevVerified !== undefined ? options.prevVerified : await env.TOPIC_MAP.get(`verified:${uid}`);
+  if (prevVerified === 'trusted') return null;
+
+  const maxMessages = Math.min(Math.max(Math.round(Number(prob?.maxMessages) || 3), 1), 20);
+  const hours = Math.min(Math.max(Math.round(Number(prob?.hours) || 24), 1), 168);
+  const ttlSeconds = hours * 3600;
+  const state = { left: maxMessages, until: Date.now() + ttlSeconds * 1000 };
+  await safePutJSON(env.TOPIC_MAP, `probation:${uid}`, state, { expirationTtl: ttlSeconds });
+  return state;
+}
+
+async function sendPendingReviewNotice(env, requestOrigin, tgUser, preview, reasons = []) {
+  const uid = String(tgUser?.id || '').trim();
+  if (!env?.TOPIC_MAP || !/^\d+$/.test(uid)) return { notified: false };
+
+  const cdKey = `rv_notify_cd:${uid}`;
+  const alreadyNotified = await env.TOPIC_MAP.get(cdKey);
+  if (alreadyNotified) {
+    return { notified: false, deduplicated: true };
+  }
+
+  const supergroupId = await resolveSupergroupId(env);
+  const mode = await resolveInboxMode(env, supergroupId);
+  if (mode === 'off') {
+    return { notified: false, mode: 'off' };
+  }
+
+  const displayName = formatDisplayName({ ...tgUser, userId: uid });
+  const reasonText = formatProbationReasons(reasons);
+  const lines = [
+    '🛡️ <b>新访客消息待审核</b>',
+    ...(mode === 'dm' ? [`访客：${escapeHtml(displayName)} · <code>${escapeHtml(uid)}</code>`] : []),
+    `原因：${escapeHtml(reasonText)}`,
+    `内容：${formatSafeReviewPreviewHtml(preview)}`,
+  ];
+  const replyMarkup = {
+    inline_keyboard: [
+      [
+        { text: '✅ 放行', callback_data: `rv:ok:${uid}` },
+        { text: '🚫 拉黑', callback_data: `rv:ban:${uid}` },
+      ],
+    ],
+  };
+
+  await env.TOPIC_MAP.put(cdKey, '1', { expirationTtl: PROBATION_NOTIFY_COOLDOWN_SECONDS });
+
+  if (mode === 'topic') {
+    let { threadId } = await ensureVisitorTopic(env, requestOrigin, tgUser, '');
+    const payload = {
+      chat_id: supergroupId,
+      message_thread_id: threadId,
+      text: lines.join('\n'),
+      parse_mode: 'HTML',
+      disable_notification: true,
+      link_preview_options: { is_disabled: true },
+      reply_markup: replyMarkup,
+    };
+    try {
+      await tgCall(env, 'sendMessage', payload);
+    } catch (err) {
+      if (/thread not found|topic_deleted|message thread not found/i.test(String(err.message))) {
+        const store = getStore(env);
+        const rec = (await store.getVisitor(uid)) || { userId: uid };
+        delete rec.thread_id;
+        await store.putVisitor(uid, rec);
+        await env.TOPIC_MAP.delete(`thread:${threadId}`);
+        ({ threadId } = await ensureVisitorTopic(env, requestOrigin, tgUser, ''));
+        await tgCall(env, 'sendMessage', { ...payload, message_thread_id: threadId });
+      } else {
+        throw err;
+      }
+    }
+    return { notified: true, mode: 'topic', threadId };
+  }
+
+  const ownerId = getOwnerChatId(env);
+  if (!ownerId) return { notified: false, mode: 'off' };
+  const sent = await tgCall(env, 'sendMessage', {
+    chat_id: Number(ownerId),
+    text: lines.join('\n'),
+    parse_mode: 'HTML',
+    disable_notification: true,
+    link_preview_options: { is_disabled: true },
+    reply_markup: replyMarkup,
+  });
+  if (sent?.result?.message_id) {
+    await saveDmMessageMap(env, sent.result.message_id, uid).catch(() => {});
+  }
+  return { notified: true, mode: 'dm', messageId: sent?.result?.message_id || null };
+}
+
+/**
+ * Checks whether an incoming verified visitor message falls inside active probation.
+ * Returns `true` when the message is held for admin review (caller MUST NOT forward).
+ */
+async function checkAndApplyProbation(env, requestOrigin, msg, config = null) {
+  if (!env?.TOPIC_MAP || !msg?.from?.id || msg.from.is_bot) return false;
+  const cfg = config || (await loadPanelConfig(env));
+  if (cfg?.pmBot?.probation?.enabled === false) return false;
+
+  const uid = String(msg.from.id);
+  const probKey = `probation:${uid}`;
+  const prob = await safeGetJSON(env.TOPIC_MAP, probKey, null);
+  if (!prob) return false;
+
+  const now = Date.now();
+  const left = Number(prob.left);
+  const until = Number(prob.until);
+  if (!(left > 0) || (until > 0 && now >= until)) {
+    await env.TOPIC_MAP.delete(probKey);
+    return false;
+  }
+
+  const check = assessProbationRisk(msg, cfg.pmBot);
+  if (check.isSuspicious) {
+    const preview = buildReviewPreview(msg);
+    await addPendingReviewMessage(env, msg.from, {
+      pmMessageId: msg.message_id,
+      chatId: msg.chat?.id ?? msg.from.id,
+      preview,
+      reasons: check.reasons,
+      at: now,
+    });
+    await sendPendingReviewNotice(env, requestOrigin, msg.from, preview, check.reasons).catch(() => {});
+    return true;
+  }
+
+  const nextLeft = left - 1;
+  if (nextLeft <= 0 || (until > 0 && now >= until)) {
+    await env.TOPIC_MAP.delete(probKey);
+  } else {
+    const remSec =
+      until > 0
+        ? Math.max(60, Math.ceil((until - now) / 1000))
+        : Math.max(1, Number(cfg.pmBot?.probation?.hours || 24)) * 3600;
+    await safePutJSON(env.TOPIC_MAP, probKey, { left: nextLeft, until }, { expirationTtl: remSec });
+  }
+  return false;
+}
+
+/**
+ * Shared admin review handler used by both Telegram `rv:` callback buttons and
+ * Mini App `POST /api/admin/visitors/:uid/review`.
+ */
+export async function reviewPendingVisitor(env, requestOrigin, targetUid, action, config = null) {
+  const uid = String(targetUid || '').trim();
+  if (!env?.TOPIC_MAP || !/^\d+$/.test(uid)) {
+    throw new Error('无效的访客 UID');
+  }
+  if (action !== 'approve' && action !== 'ban') {
+    throw new Error('无效的审核操作');
+  }
+
+  const cfg = config || (await loadPanelConfig(env));
+  const rec = await getStore(env).getVisitor(uid);
+  const pending = filterFreshPendingReview(rec?.pendingReview || []);
+
+  if (pending.length === 0) {
+    // Clean up any stale/expired pendingReview entries silently
+    if (Array.isArray(rec?.pendingReview) && rec.pendingReview.length > 0) {
+      await clearPendingReviewMessages(env, uid);
+    }
+    const visitor = await getVisitorDetail(env, uid);
+    return { ok: true, alreadyHandled: true, action, deliveredCount: 0, visitor };
+  }
+
+  // Clear pending queue & probation first so concurrent button taps never double-deliver
+  await clearPendingReviewMessages(env, uid);
+  await env.TOPIC_MAP.delete(`probation:${uid}`);
+  await env.TOPIC_MAP.delete(`rv_notify_cd:${uid}`);
+
+  if (action === 'ban') {
+    const visitor = await applyVisitorAction(env, uid, 'ban');
+    const latestPending = pending[pending.length - 1];
+    await recordBlockedSpam(env, cfg, {
+      reason: 'probation_ban',
+      uid,
+      name: [rec?.first_name, rec?.last_name].filter(Boolean).join(' '),
+      username: rec?.username || '',
+      preview: latestPending?.preview || '',
+    });
+    return { ok: true, alreadyHandled: false, action: 'ban', deliveredCount: 0, visitor };
+  }
+
+  const fromUser = {
+    id: Number(uid),
+    first_name: rec?.first_name || '',
+    last_name: rec?.last_name || '',
+    username: rec?.username || '',
+    language_code: rec?.language_code || '',
+  };
+
+  let deliveredCount = 0;
   for (const item of pending) {
-    await processVisitorMessage(
+    const delivered = await deliverVisitorMessage(
       env,
       requestOrigin,
       {
-        from: state.user,
-        chat: { id: item.chatId },
-        message_id: item.messageId,
-        text: item.text || item.preview || '',
-        keywordText: item.text || item.caption || '',
-        caption: item.caption || '',
-        entities: item.entities || [],
-        caption_entities: item.caption_entities || [],
-        photo: item.photo || null,
-        document: item.document || null,
+        from: fromUser,
+        chat: { id: Number(item.chatId || uid) },
+        message_id: Number(item.pmMessageId),
+        text: item.preview || '',
       },
-      cfg
-    ).catch(() => {});
+      { forwardToTopic: forwardMessageToTopic }
+    ).catch(() => ({ delivered: false }));
+    if (delivered?.delivered) deliveredCount += 1;
+  }
+
+  const visitor = await getVisitorDetail(env, uid);
+  return { ok: true, alreadyHandled: false, action: 'approve', deliveredCount, visitor };
+}
+
+async function flushPendingMessages(env, requestOrigin, state, config = null) {
+  const pending = Array.isArray(state.pending) ? state.pending : [];
+  const cfg = config || (await loadPanelConfig(env));
+  const uid = String(state?.user?.id || state?.userId || '');
+  const skipProbation =
+    !uid ||
+    (await isUserAdmin(env, uid, tgCall)) ||
+    (await env.TOPIC_MAP?.get(`verified:${uid}`)) === 'trusted';
+  for (const item of pending) {
+    const replayedMsg = {
+      from: state.user,
+      chat: { id: item.chatId },
+      message_id: item.messageId,
+      text: item.text || item.preview || '',
+      keywordText: item.text || item.caption || '',
+      caption: item.caption || '',
+      entities: item.entities || [],
+      caption_entities: item.caption_entities || [],
+      photo: item.photo || null,
+      document: item.document || null,
+    };
+    if (!skipProbation) {
+      const held = await checkAndApplyProbation(env, requestOrigin, replayedMsg, cfg).catch(() => false);
+      if (held) continue;
+    }
+    await processVisitorMessage(env, requestOrigin, replayedMsg, cfg).catch(() => {});
   }
 }
 
 /**
- * Completes a Cloudflare Turnstile strict verification session from `/verify-submit`.
+ * Atomically claims a single-use verification key (nonce or session completion).
+ * - On D1 (`env.DB` bound): uses SQLite atomic `INSERT ... ON CONFLICT DO UPDATE ... RETURNING count` (`limit = 1`),
+ *   giving strict cross-isolate single-use guarantees.
+ * - On KV-only deployments: combines synchronous in-isolate burst protection with KV rate-limit writes (best-effort
+ *   across isolates due to Workers KV eventual consistency; bind D1 for strict cross-isolate atomicity).
  */
-export async function completeTurnstileVerification(env, requestOrigin, verifyId) {
+export async function claimVerifyOnce(env, claimKey, ttlSec = 600) {
+  const cleanKey = String(claimKey || '').trim();
+  if (!cleanKey) return false;
+  const scopeObj = env?.DB || env?.TOPIC_MAP || null;
+  if (!claimInIsolate(cleanKey, ttlSec * 1000, Date.now(), scopeObj)) {
+    return false;
+  }
+  const store = getStore(env);
+  if (store?.checkRateLimit) {
+    return await store.checkRateLimit(cleanKey, 1, ttlSec);
+  }
+  return true;
+}
+
+/**
+ * Completes a WebApp strict verification session (Cloudflare Turnstile or self-hosted curve drag)
+ * from `/verify-submit`. Writes `verified:<uid>` (idempotent) before taking the atomic single-use
+ * completion claim so a partial KV failure never traps a user as "alreadyCompleted", while racing
+ * double-submits can never replay pending messages twice.
+ */
+export async function completeWebAppVerification(env, requestOrigin, verifyId, options = {}) {
   const state = await safeGetJSON(env.TOPIC_MAP, `chal:${verifyId}`, null);
   if (!state) {
     return { ok: false, error: '验证会话已过期，请重新发送消息' };
   }
+
+  const method = options.method === 'curve_drag' || state.mode === 'curve_drag' ? 'curve_drag' : 'turnstile';
+  const methodLabel = method === 'curve_drag' ? '曲线缺口人机验证' : 'Cloudflare 人机验证';
+  const verifiedValue = method === 'curve_drag' ? 'curve_drag:v1' : 'turnstile:v1';
+
   const config = await loadPanelConfig(env);
   const ttlDays = Math.max(1, Number(config.pmBot.verifiedDays || 30));
   const hasPending = Array.isArray(state.pending) && state.pending.length > 0;
   const doneText = hasPending
-    ? '✅ <b>Cloudflare 人机验证已通过！</b>您的消息已自动送达给主人，请耐心等待回复（也可继续直接打字补充）🌸'
-    : '✅ <b>Cloudflare 人机验证已通过！</b>\n\n现在您可以直接在下方输入框打字（或发图片 / 语音）给主人留言啦 🌸';
+    ? `✅ <b>${methodLabel}已通过！</b>您的消息已自动送达给主人，请耐心等待回复（也可继续直接打字补充）🌸`
+    : `✅ <b>${methodLabel}已通过！</b>\n\n现在您可以直接在下方输入框打字（或发图片 / 语音）给主人留言啦 🌸`;
   const doneMarkup =
     !hasPending && config.pmBot.showPanelButtonInWelcome !== false
       ? { inline_keyboard: [[buildPanelButton(env, requestOrigin, '✨ 查看个人面板', { isGroup: false })]] }
       : undefined;
 
-  await env.TOPIC_MAP.put(`verified:${state.userId}`, 'turnstile:v1', { expirationTtl: ttlDays * 86400 });
+  const prevVerified = await env.TOPIC_MAP.get(`verified:${state.userId}`);
+  if (prevVerified !== 'trusted') {
+    await env.TOPIC_MAP.put(`verified:${state.userId}`, verifiedValue, { expirationTtl: ttlDays * 86400 });
+    await startVisitorProbation(env, state.userId, config, { prevVerified });
+    await invalidateVisitorSummaryCache(env).catch(() => {});
+  }
   await env.TOPIC_MAP.delete(`needs_verify:${state.userId}`);
-  await env.TOPIC_MAP.delete(`chal:${verifyId}`);
-  await env.TOPIC_MAP.delete(`user_challenge:${state.userId}`);
   await env.TOPIC_MAP.delete(`verify_cool:${state.userId}`);
   await env.TOPIC_MAP.delete(`verify_cool_hint:${state.userId}`);
+
+  // Take atomic completion claim ONLY after visitor is safely marked verified, right before
+  // deleting challenge state and replaying pending messages exactly once.
+  const claimed = await claimVerifyOnce(env, `vclaim:done:${verifyId}`, 600);
+  if (!claimed) {
+    return { ok: true, alreadyCompleted: true };
+  }
+
+  await env.TOPIC_MAP.delete(`chal:${verifyId}`);
+  await env.TOPIC_MAP.delete(`curve:${verifyId}`);
+  await env.TOPIC_MAP.delete(`user_challenge:${state.userId}`);
 
   if (state.challengeChatId && state.challengeMessageId) {
     await tgCall(env, 'editMessageText', {
@@ -740,6 +1268,83 @@ export async function completeTurnstileVerification(env, requestOrigin, verifyId
 
   await flushPendingMessages(env, requestOrigin, state, config);
   return { ok: true };
+}
+
+/**
+ * Backward-compatible alias for Cloudflare Turnstile completion.
+ */
+export async function completeTurnstileVerification(env, requestOrigin, verifyId) {
+  return completeWebAppVerification(env, requestOrigin, verifyId, { method: 'turnstile' });
+}
+
+/**
+ * Handles a failed self-hosted curve-drag submission:
+ * - Enforces atomic per-user failure tracking (`vfail:<uid>` via `store.checkRateLimit`) so concurrent
+ *   refreshes or `/start` retries can never reset the failure budget.
+ * - Writes new puzzle secret ONLY into dedicated `curve:<vid>` and keeps `user_challenge:<uid>` TTL in sync.
+ */
+export async function handleCurveVerifyFailure(env, verifyId, state, curveState, config, errorMessage = '') {
+  const maxFails = Math.max(1, Number(config?.pmBot?.maxVerifyFailures || 2));
+  const cooldownMins = Math.max(1, Number(config?.pmBot?.cooldownMinutes || 10));
+  const nextFails = (Number(state?.failures) || 0) + 1;
+
+  let atomicBudgetOk = true;
+  if (maxFails <= 1) {
+    atomicBudgetOk = false;
+  } else {
+    const store = getStore(env);
+    if (store?.checkRateLimit) {
+      atomicBudgetOk = await store.checkRateLimit(`vfail:${state.userId}`, maxFails - 1, cooldownMins * 60);
+    }
+  }
+
+  if (!atomicBudgetOk || nextFails >= maxFails) {
+    await env.TOPIC_MAP.put(`verify_cool:${state.userId}`, '1', { expirationTtl: cooldownMins * 60 });
+    await env.TOPIC_MAP.delete(`verify_cool_hint:${state.userId}`);
+    await env.TOPIC_MAP.delete(`chal:${verifyId}`);
+    await env.TOPIC_MAP.delete(`curve:${verifyId}`);
+    await env.TOPIC_MAP.delete(`user_challenge:${state.userId}`);
+    await recordBlockedSpam(env, config, {
+      reason: 'curve_fail',
+      uid: state.userId,
+      user: state.user,
+      detail: `${maxFails}x`,
+      preview: state.pending?.[0]?.preview || '',
+    });
+
+    if (state.challengeChatId && state.challengeMessageId) {
+      await tgCall(env, 'editMessageText', {
+        chat_id: state.challengeChatId,
+        message_id: state.challengeMessageId,
+        text: `⏳ <b>验证失败次数过多</b>，请于 ${cooldownMins} 分钟后再试。`,
+        parse_mode: 'HTML',
+      }).catch(() => {});
+    }
+
+    return {
+      locked: true,
+      attemptsLeft: 0,
+      cooldownMinutes: cooldownMins,
+      error: `连续验证失败 ${maxFails} 次，已进入 ${cooldownMins} 分钟冷却，请稍后再试`,
+    };
+  }
+
+  const next = await generateCurveChallenge();
+  const nextCurveState = {
+    secret: next.secret,
+    refreshCount: Number(curveState?.refreshCount ?? state?.refreshCount ?? 0),
+    reopenCount: Number(curveState?.reopenCount || 0),
+  };
+  await safePutJSON(env.TOPIC_MAP, `curve:${verifyId}`, nextCurveState, { expirationTtl: 300 });
+  await safePutJSON(env.TOPIC_MAP, `chal:${verifyId}`, { ...state, failures: nextFails }, { expirationTtl: 300 });
+  await env.TOPIC_MAP.put(`user_challenge:${state.userId}`, verifyId, { expirationTtl: 300 }).catch(() => {});
+
+  return {
+    locked: false,
+    attemptsLeft: Math.max(1, maxFails - nextFails),
+    nextPuzzle: next.client,
+    error: errorMessage || '位置差了一点点，已换一道新曲线，请重试',
+  };
 }
 
 async function startVerificationChallenge(env, requestOrigin, msg, config, risk = null, options = {}) {
@@ -764,6 +1369,7 @@ async function startVerificationChallenge(env, requestOrigin, msg, config, risk 
   // Carried over when a challenge is refreshed via /start or the Mini App PM button, so re-issuing a
   // challenge can never reset the failure counter (which would allow unlimited guessing) or drop queued messages.
   let carriedFailures = 0;
+  let carriedRefreshes = 0;
   let carriedPending = [];
   let carriedEscalation = false;
   const existingChalId = await env.TOPIC_MAP.get(`user_challenge:${uid}`);
@@ -787,10 +1393,19 @@ async function startVerificationChallenge(env, requestOrigin, msg, config, risk 
     }
     if (existingState) {
       carriedFailures = Number(existingState.failures) || 0;
-      // A visitor already escalated to strict Turnstile must not downgrade by re-sending /start
+      const existingCurve =
+        existingState.mode === 'curve_drag'
+          ? await safeGetJSON(env.TOPIC_MAP, `curve:${existingChalId}`, null)
+          : null;
+      carriedRefreshes = Math.max(
+        Number(existingCurve?.refreshCount || 0),
+        Number(existingState.refreshCount || 0)
+      );
+      // A visitor already escalated to strict verification must not downgrade by re-sending /start
       carriedEscalation = Boolean(existingState.escalated);
       carriedPending = Array.isArray(existingState.pending) ? existingState.pending.slice(0, 3) : [];
       await env.TOPIC_MAP.delete(`chal:${existingChalId}`);
+      await env.TOPIC_MAP.delete(`curve:${existingChalId}`);
       if (existingState.welcomePhotoMessageId && existingState.challengeChatId) {
         await tgCall(env, 'deleteMessage', {
           chat_id: existingState.challengeChatId,
@@ -816,11 +1431,14 @@ async function startVerificationChallenge(env, requestOrigin, msg, config, risk 
   const turnstileReady = Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET);
   const hasStickerBank =
     Array.isArray(config.pmBot.stickerChallenges) && config.pmBot.stickerChallenges.length > 0;
+  // Smart escalation upgrades high-risk spam to Turnstile when keys exist,
+  // or to zero-key self-hosted curve_drag when Turnstile keys are absent.
+  const escalateTo = turnstileReady ? 'turnstile' : 'curve_drag';
   const shouldEscalate = Boolean(
-    turnstileReady && (carriedEscalation || (config.pmBot.smartEscalation && risk?.isHighRisk))
+    carriedEscalation || (config.pmBot.smartEscalation !== false && risk?.isHighRisk)
   );
-  let mode = shouldEscalate ? 'turnstile' : desiredMode;
-  if (mode === 'turnstile' && !turnstileReady) mode = hasStickerBank ? 'sticker_quiz' : 'emoji';
+  let mode = shouldEscalate ? escalateTo : desiredMode;
+  if (mode === 'turnstile' && !turnstileReady) mode = 'curve_drag';
   if (mode === 'sticker_quiz' && !hasStickerBank) mode = 'emoji';
   const verifyId = randomId(12);
 
@@ -870,25 +1488,36 @@ async function startVerificationChallenge(env, requestOrigin, msg, config, risk 
     pending: initialPending,
   };
 
-  // Strict Mode: Cloudflare Turnstile inside Telegram WebApp overlay
-  if (mode === 'turnstile') {
+  // Strict WebApp Verification: Cloudflare Turnstile OR Self-Hosted Broken-Curve Drag (`curve_drag`)
+  // Puzzle PNGs for `curve_drag` are generated lazily when `/verify` loads so webhooks stay instant.
+  if (mode === 'turnstile' || mode === 'curve_drag') {
     const verifyUrl = `${requestOrigin.replace(/\/$/, '')}/verify?vid=${encodeURIComponent(verifyId)}`;
+    const isCurve = mode === 'curve_drag';
+    const providerName = isCurve ? '曲线缺口拖拽验证' : 'Cloudflare 人机核验';
     const coreNotice = shouldEscalate
       ? risk?.isMedia
-        ? '🛡️ <b>安全验证（拦截首条图片/媒体）</b>\n\n为防广告海报骚扰，首次联系请先完成 Cloudflare 人机核验，通过后再发送图片或消息。'
-        : '🛡️ <b>安全验证（触发智能风控升级）</b>\n\n检测到消息含转发/外链或异常特征，请先完成 Cloudflare 人机核验，通过后重新发送正常消息即可联系站长。'
+        ? `🛡️ <b>安全验证（拦截首条图片/媒体）</b>\n\n为防广告海报骚扰，首次联系请先完成${providerName}，通过后再发送图片或消息。`
+        : `🛡️ <b>安全验证（触发智能风控升级）</b>\n\n检测到消息含转发/外链或异常特征，请先完成${providerName}，通过后重新发送正常消息即可联系站长。`
       : fromStart
-        ? '🛡️ <b>首次联系请先完成人机验证</b>\n\n点击下方按钮完成核验后，即可直接在输入框打字给主人发消息。'
-        : '🛡️ <b>安全验证（严格模式）</b>\n\n请点击下方按钮完成 Cloudflare 人机核验，验证通过后您的消息将自动送达。';
+        ? isCurve
+          ? '〰️ <b>首次联系请先完成曲线补全验证</b>\n\n点击下方按钮拖动补全缺口曲线后，即可直接在输入框打字给主人发消息。'
+          : '🛡️ <b>首次联系请先完成人机验证</b>\n\n点击下方按钮完成核验后，即可直接在输入框打字给主人发消息。'
+        : isCurve
+          ? '〰️ <b>安全验证（曲线缺口拖拽）</b>\n\n请点击下方按钮拖动补全缺口曲线，验证通过后您的消息将自动送达。'
+          : '🛡️ <b>安全验证（严格模式）</b>\n\n请点击下方按钮完成 Cloudflare 人机核验，验证通过后您的消息将自动送达。';
+    const btnText = isCurve ? '〰️ 点击拖动补全曲线验证' : '🛡️ 点击完成人机验证';
     const sent = await tgCall(env, 'sendMessage', {
       chat_id: msg.chat.id,
       text: `${welcomeHeaderHtml}${coreNotice}`,
       parse_mode: 'HTML',
       reply_markup: {
-        inline_keyboard: [[{ text: '🛡️ 点击完成人机验证', web_app: { url: verifyUrl } }]],
+        inline_keyboard: [[{ text: btnText, web_app: { url: verifyUrl } }]],
       },
     });
     baseState.challengeMessageId = sent?.result?.message_id || null;
+    if (isCurve) {
+      baseState.refreshCount = carriedRefreshes;
+    }
     await safePutJSON(env.TOPIC_MAP, `chal:${verifyId}`, baseState, { expirationTtl: 300 });
     await env.TOPIC_MAP.put(`user_challenge:${uid}`, verifyId, { expirationTtl: 300 });
     return;
@@ -1118,6 +1747,182 @@ async function handleRankCommand(env, requestOrigin, msg, config) {
   });
 }
 
+const VISITOR_ACTION_MAP = {
+  ban: { action: 'ban', reply: '🚫 已拉黑该用户，其后续消息将被静默忽略。' },
+  unban: { action: 'unban', reply: '✅ 已解除拉黑，恢复消息接收。' },
+  trust: { action: 'trust', reply: '⭐ 已设为永久信任，免除人机验证。' },
+  reset: { action: 'reset', reply: '🔄 已重置验证状态，用户下次发消息需重新验证。' },
+  close: {
+    action: 'close',
+    reply: '🔒 已关闭本次对话。',
+    notifyUser: '🔒 当前对话已由站长关闭，感谢您的联系。',
+  },
+  open: {
+    action: 'open',
+    reply: '🔓 已重新开启对话。',
+    notifyUser: '🔓 站长已重新开启对话，您可以继续发送消息。',
+  },
+};
+
+/**
+ * Shared visitor moderation / recall / info command handler used by both
+ * Forum Topic mode (`ctx.mode === 'topic'`) and Bot DM push mode (`ctx.mode === 'dm'`).
+ * Returns `true` if `cmd` was handled, `false` otherwise.
+ */
+async function runVisitorCommand(env, origin, targetUid, cmd, ctx) {
+  const isTopic = ctx.mode === 'topic';
+  const threadPart = isTopic && ctx.threadId ? { message_thread_id: ctx.threadId } : {};
+
+  if (cmd === 'del' || cmd === 'recall') {
+    const recallRes = isTopic
+      ? await recallAdminVisitorMessage(env, targetUid, ctx.replyToMessageId || null, tgCall)
+      : await recallAdminVisitorMessage(env, targetUid, null, tgCall, null, {
+          replyToDmMsgId: ctx.replyToMessageId || null,
+        });
+    await tgCall(env, 'sendMessage', {
+      chat_id: ctx.chatId,
+      ...threadPart,
+      reply_to_message_id: ctx.messageId,
+      text: recallRes.ok ? '🗑️ 已撤回发给访客的该条私聊消息。' : `⚠️ ${recallRes.error}`,
+    }).catch(() => {});
+    return true;
+  }
+
+  if (cmd === 'info') {
+    const detail = await getVisitorDetail(env, targetUid);
+    if (detail) {
+      const sent = await sendVisitorCardMessage(
+        env,
+        ctx.chatId,
+        isTopic ? ctx.threadId : null,
+        origin,
+        detail,
+        ctx.config
+      );
+      if (!isTopic && sent?.result?.message_id) {
+        await saveDmMessageMap(env, sent.result.message_id, targetUid).catch(() => {});
+      }
+    }
+    return true;
+  }
+
+  const actionCfg = VISITOR_ACTION_MAP[cmd];
+  if (!actionCfg) return false;
+
+  const detail = await applyVisitorAction(env, targetUid, actionCfg.action);
+  const sent = await tgCall(env, 'sendMessage', {
+    chat_id: ctx.chatId,
+    ...threadPart,
+    text: actionCfg.reply,
+    reply_markup: buildVisitorModerationKeyboard(env, origin, detail, { isGroup: isTopic }),
+  });
+  if (!isTopic && sent?.result?.message_id) {
+    await saveDmMessageMap(env, sent.result.message_id, targetUid).catch(() => {});
+  }
+  if (actionCfg.notifyUser) {
+    await tgCall(env, 'sendMessage', { chat_id: Number(targetUid), text: actionCfg.notifyUser }).catch(() => {});
+  }
+  return true;
+}
+
+const DM_VISITOR_COMMANDS_HINT = '/del /ban /unban /trust /reset /close /open /info';
+
+/**
+ * In DM push mode only the owner (first ADMIN_IDS UID) receives pushes and can reply.
+ * Other admins get a one-time (24h) notice instead of having their messages routed anywhere.
+ */
+async function notifyCoAdminInDmMode(env, msg) {
+  const uid = String(msg.from.id);
+  if (env.TOPIC_MAP) {
+    const hintKey = `hint:dm_coadmin:${uid}`;
+    if (await env.TOPIC_MAP.get(hintKey)) return;
+    await env.TOPIC_MAP.put(hintKey, '1', { expirationTtl: 86400 });
+  }
+  await tgCall(env, 'sendMessage', {
+    chat_id: msg.chat.id,
+    reply_to_message_id: msg.message_id,
+    text: '💡 当前为 Bot 私聊推送模式，只有主人（ADMIN_IDS 中的第一个 UID）能在这里收到推送并回复访客。多人协作请绑定话题群（/bind），或在面板「访客」里回复。',
+  }).catch(() => {});
+}
+
+/**
+ * Handles owner replies and moderation commands in private chat when running in DM push mode.
+ * Never guesses a recipient when the owner did not quote a mapped push message.
+ */
+async function handleOwnerDmReply(env, requestOrigin, msg, config, parsed) {
+  const uid = String(msg.from.id);
+  const replyToId = msg.reply_to_message?.message_id || null;
+  const targetUid = replyToId ? await lookupDmMessageMap(env, replyToId) : '';
+
+  if (!targetUid) {
+    if (parsed && (parsed.cmd === 'del' || parsed.cmd === 'recall')) {
+      await tgCall(env, 'sendMessage', {
+        chat_id: msg.chat.id,
+        reply_to_message_id: msg.message_id,
+        text: '⚠️ 未找到该条消息对应的私聊记录（仅支持撤回站长发出的近期消息）',
+      }).catch(() => {});
+      return;
+    }
+
+    if (env.TOPIC_MAP) {
+      const hintKey = `hint:dm_reply:${uid}`;
+      const hinted = await env.TOPIC_MAP.get(hintKey);
+      if (!hinted) {
+        await env.TOPIC_MAP.put(hintKey, '1', { expirationTtl: 86400 });
+        await tgCall(env, 'sendMessage', {
+          chat_id: msg.chat.id,
+          reply_to_message_id: msg.message_id,
+          text: '💡 请引用回复某条推送，消息才会发给访客。',
+        }).catch(() => {});
+      }
+    }
+    return;
+  }
+
+  if (parsed) {
+    const handled = await runVisitorCommand(env, requestOrigin, targetUid, parsed.cmd, {
+      mode: 'dm',
+      chatId: msg.chat.id,
+      threadId: null,
+      messageId: msg.message_id,
+      replyToMessageId: replyToId,
+      config,
+    });
+    if (handled) return;
+
+    // Unknown or mistyped command: never send the raw command text to the visitor
+    await tgCall(env, 'sendMessage', {
+      chat_id: msg.chat.id,
+      reply_to_message_id: msg.message_id,
+      text: `⚠️ 未识别的命令 /${parsed.cmd}，消息没有发给访客。\n引用推送时可用：${DM_VISITOR_COMMANDS_HINT}`,
+    }).catch(() => {});
+    return;
+  }
+
+  try {
+    const copied = await tgCall(env, 'copyMessage', {
+      chat_id: Number(targetUid),
+      from_chat_id: msg.chat.id,
+      message_id: msg.message_id,
+    });
+    await saveDmMessageMap(env, msg.message_id, targetUid).catch(() => {});
+    await recordVisitorExchange(env, targetUid, msg, {
+      sender: 'admin',
+      pmMessageId: copied?.result?.message_id || null,
+      topicMsgId: null,
+      dmMsgId: msg.message_id,
+      incrementCount: true,
+      preview: previewTextOfMessage(msg),
+    }).catch(() => {});
+  } catch (err) {
+    await tgCall(env, 'sendMessage', {
+      chat_id: msg.chat.id,
+      reply_to_message_id: msg.message_id,
+      text: `⚠️ 回复发送失败（对方可能已停用机器人）：${err.message}`,
+    }).catch(() => {});
+  }
+}
+
 async function handleAdminSupergroupMessage(env, requestOrigin, msg, config) {
   const isAdmin = await isUserAdmin(env, msg.from.id, tgCall);
   if (!isAdmin) return;
@@ -1200,59 +2005,23 @@ async function handleAdminSupergroupMessage(env, requestOrigin, msg, config) {
   }
 
   if (parsed) {
-    const cmd = parsed.cmd;
-    if (cmd === 'del' || cmd === 'recall') {
-      const replyTopicMsgId = msg.reply_to_message?.message_id || null;
-      const recallRes = await recallAdminVisitorMessage(env, targetUid, replyTopicMsgId, tgCall);
-      await tgCall(env, 'sendMessage', {
-        chat_id: msg.chat.id,
-        message_thread_id: threadId,
-        reply_to_message_id: msg.message_id,
-        text: recallRes.ok
-          ? '🗑️ 已撤回发给访客的该条私聊消息。'
-          : `⚠️ ${recallRes.error}`,
-      }).catch(() => {});
-      return;
-    }
-    if (cmd === 'info') {
-      const detail = await getVisitorDetail(env, targetUid);
-      if (detail) {
-        await sendVisitorCardMessage(env, msg.chat.id, threadId, requestOrigin, detail, config);
-      }
-      return;
-    }
-
-    const actionMap = {
-      ban: { action: 'ban', reply: '🚫 已拉黑该用户，其后续消息将被静默忽略。' },
-      unban: { action: 'unban', reply: '✅ 已解除拉黑，恢复消息接收。' },
-      trust: { action: 'trust', reply: '⭐ 已设为永久信任，免除人机验证。' },
-      reset: { action: 'reset', reply: '🔄 已重置验证状态，用户下次发消息需重新验证。' },
-      close: {
-        action: 'close',
-        reply: '🔒 已关闭本次对话。',
-        notifyUser: '🔒 当前对话已由站长关闭，感谢您的联系。',
-      },
-      open: {
-        action: 'open',
-        reply: '🔓 已重新开启对话。',
-        notifyUser: '🔓 站长已重新开启对话，您可以继续发送消息。',
-      },
-    };
-
-    if (actionMap[cmd]) {
-      const cfg = actionMap[cmd];
-      const detail = await applyVisitorAction(env, targetUid, cfg.action);
-      await tgCall(env, 'sendMessage', {
-        chat_id: msg.chat.id,
-        message_thread_id: threadId,
-        text: cfg.reply,
-        reply_markup: buildVisitorModerationKeyboard(env, requestOrigin, detail),
-      });
-      if (cfg.notifyUser) {
-        await tgCall(env, 'sendMessage', { chat_id: Number(targetUid), text: cfg.notifyUser }).catch(() => {});
-      }
-      return;
-    }
+    // In Telegram Forum Topics, an unquoted message still carries `reply_to_message` pointing to
+    // the topic creation service message (`message_id === threadId`). Treat that as no explicit quote
+    // so `/del` cleanly falls back to recalling the latest reply.
+    const rawReply = msg.reply_to_message;
+    const isImplicitTopicRoot =
+      Boolean(rawReply?.forum_topic_created) ||
+      (rawReply?.message_id != null && Number(rawReply.message_id) === Number(threadId));
+    const explicitReplyToId = rawReply && !isImplicitTopicRoot ? rawReply.message_id : null;
+    const handled = await runVisitorCommand(env, requestOrigin, targetUid, parsed.cmd, {
+      mode: 'topic',
+      chatId: msg.chat.id,
+      threadId,
+      messageId: msg.message_id,
+      replyToMessageId: explicitReplyToId,
+      config,
+    });
+    if (handled) return;
   }
 
   // Forward admin reply back to the visitor
@@ -1265,6 +2034,7 @@ async function handleAdminSupergroupMessage(env, requestOrigin, msg, config) {
     await recordVisitorExchange(env, targetUid, msg, {
       sender: 'admin',
       pmMessageId: copied?.result?.message_id || null,
+      topicChatId: msg.chat.id,
       incrementCount: true,
       preview: previewTextOfMessage(msg),
     }).catch(() => {});
@@ -1280,9 +2050,9 @@ async function handleAdminSupergroupMessage(env, requestOrigin, msg, config) {
 async function handleCallbackQuery(env, requestOrigin, cq, config) {
   const data = String(cq.data || '');
 
-  // 1. Verification inline button (Emoji or Quiz): v:<verifyId>:<choiceIdx>
+  // 1. Verification inline button (Emoji, Quiz, or Sticker Quiz): v:<verifyId>:<choiceIdx>[:<step>]
   if (data.startsWith('v:')) {
-    const [, verifyId, idxStr] = data.split(':');
+    const [, verifyId, idxStr, stepStr] = data.split(':');
     const state = await safeGetJSON(env.TOPIC_MAP, `chal:${verifyId}`, null);
     if (!state) {
       await tgCall(env, 'answerCallbackQuery', {
@@ -1297,6 +2067,26 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
       return;
     }
 
+    const currentStep = Math.max(0, Math.trunc(Number(state.step || 0)));
+    const callbackStep = stepStr !== undefined ? Number(stepStr) : 0;
+    if (!Number.isInteger(callbackStep) || callbackStep !== currentStep) {
+      await tgCall(env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: '题目已刷新，请点击最新选项。',
+      }).catch(() => {});
+      return;
+    }
+
+    // Atomic per-step tap lock defeats concurrent 9-button blast scripts and double-tap races
+    const tapClaimed = await claimVerifyOnce(env, `vclaim:tap:${verifyId}:${callbackStep}`, 600);
+    if (!tapClaimed) {
+      await tgCall(env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: '正在处理中，请稍候…',
+      }).catch(() => {});
+      return;
+    }
+
     // Layer 3: Honeypot trap button — defaults to temporary cooldown so misclicking humans are never permanently lost;
     // admins who prefer strict permanent blocking can switch `pmBot.honeypotAction` to `'ban'`.
     if (idxStr === 'trap') {
@@ -1304,7 +2094,13 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
       const cooldownMins = Math.max(1, Number(config.pmBot.cooldownMinutes || 10));
       await env.TOPIC_MAP.delete(`chal:${verifyId}`);
       await env.TOPIC_MAP.delete(`user_challenge:${state.userId}`);
-      await recordBlockedSpam(env);
+      await recordBlockedSpam(env, config, {
+        reason: 'honeypot',
+        uid: state.userId,
+        user: cq.from || state.user,
+        detail: trapAction,
+        preview: state.pending?.[0]?.preview || '',
+      });
       if (state.stickerMessageId && cq.message?.chat?.id) {
         await tgCall(env, 'deleteMessage', {
           chat_id: cq.message.chat.id,
@@ -1318,6 +2114,7 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
           incrementMsg: false,
           lastPreview: '[触发蜜罐陷阱 · 已自动拉黑]',
         }).catch(() => {});
+        await invalidateVisitorSummaryCache(env).catch(() => {});
         await tgCall(env, 'answerCallbackQuery', {
           callback_query_id: cq.id,
           text: '🚫 触发防脚本陷阱，已拒绝访问。',
@@ -1353,12 +2150,28 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
       const cooldownMins = Math.max(1, Number(config.pmBot.cooldownMinutes || 10));
       const nextFails = (Number(state.failures) || 0) + 1;
 
-      if (nextFails >= maxFails) {
+      let atomicBudgetOk = true;
+      if (maxFails <= 1) {
+        atomicBudgetOk = false;
+      } else {
+        const store = getStore(env);
+        if (store?.checkRateLimit) {
+          atomicBudgetOk = await store.checkRateLimit(`vfail:${state.userId}`, maxFails - 1, cooldownMins * 60);
+        }
+      }
+
+      if (!atomicBudgetOk || nextFails >= maxFails) {
         await env.TOPIC_MAP.put(`verify_cool:${state.userId}`, '1', { expirationTtl: cooldownMins * 60 });
         await env.TOPIC_MAP.delete(`verify_cool_hint:${state.userId}`);
         await env.TOPIC_MAP.delete(`chal:${verifyId}`);
         await env.TOPIC_MAP.delete(`user_challenge:${state.userId}`);
-        await recordBlockedSpam(env);
+        await recordBlockedSpam(env, config, {
+          reason: 'verify_fail',
+          uid: state.userId,
+          user: cq.from || state.user,
+          detail: state.mode || 'emoji',
+          preview: state.pending?.[0]?.preview || '',
+        });
         if (state.stickerMessageId && cq.message?.chat?.id) {
           await tgCall(env, 'deleteMessage', {
             chat_id: cq.message.chat.id,
@@ -1380,14 +2193,16 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
         return;
       }
 
-      // 1st mistake -> reshuffle brand new challenge to defeat brute-force scripts!
+      // 1st mistake -> reshuffle brand new challenge with incremented step nonce to defeat stale replays!
+      const nextStep = currentStep + 1;
       let refreshed;
       if (state.mode === 'sticker_quiz') {
         const nextStickerChal = generateStickerChallenge(
           config.pmBot.stickerChallenges,
           verifyId,
           config.pmBot.enableHoneypot !== false,
-          state.stickerChallengeId || ''
+          state.stickerChallengeId || '',
+          nextStep
         );
         if (nextStickerChal) {
           if (
@@ -1414,19 +2229,22 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
         refreshed = generateInlineChallenge(
           state.mode === 'quiz' ? 'quiz' : 'emoji',
           verifyId,
-          config.pmBot.enableHoneypot !== false
+          config.pmBot.enableHoneypot !== false,
+          nextStep
         );
       }
       state.failures = nextFails;
+      state.step = nextStep;
       state.correctIndex = refreshed.correctIndex;
       await safePutJSON(env.TOPIC_MAP, `chal:${verifyId}`, state, { expirationTtl: 300 });
+      await env.TOPIC_MAP.put(`user_challenge:${state.userId}`, verifyId, { expirationTtl: 300 }).catch(() => {});
 
       const remaining = maxFails - nextFails;
       await tgCall(env, 'answerCallbackQuery', {
         callback_query_id: cq.id,
         text: `❌ 选错了，已换新题！还剩 ${remaining} 次机会`,
         show_alert: true,
-      });
+      }).catch(() => {});
       await tgCall(env, 'editMessageText', {
         chat_id: cq.message.chat.id,
         message_id: cq.message.message_id,
@@ -1438,14 +2256,27 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
     }
 
     const ttlDays = Math.max(1, Number(config.pmBot.verifiedDays || 30));
-    await env.TOPIC_MAP.put(`verified:${state.userId}`, `${state.mode || 'emoji'}:v1`, {
-      expirationTtl: ttlDays * 86400,
-    });
+    const prevVerified = await env.TOPIC_MAP.get(`verified:${state.userId}`);
+    if (prevVerified !== 'trusted') {
+      await env.TOPIC_MAP.put(`verified:${state.userId}`, `${state.mode || 'emoji'}:v1`, {
+        expirationTtl: ttlDays * 86400,
+      });
+      await startVisitorProbation(env, state.userId, config, { prevVerified });
+      await invalidateVisitorSummaryCache(env).catch(() => {});
+    }
     await env.TOPIC_MAP.delete(`needs_verify:${state.userId}`);
-    await env.TOPIC_MAP.delete(`chal:${verifyId}`);
-    await env.TOPIC_MAP.delete(`user_challenge:${state.userId}`);
     await env.TOPIC_MAP.delete(`verify_cool:${state.userId}`);
     await env.TOPIC_MAP.delete(`verify_cool_hint:${state.userId}`);
+
+    // Atomic completion claim guarantees pending messages can never be replayed twice
+    const doneClaimed = await claimVerifyOnce(env, `vclaim:done:${verifyId}`, 600);
+    if (!doneClaimed) {
+      await tgCall(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '✅ 验证已通过 🌸' }).catch(() => {});
+      return;
+    }
+
+    await env.TOPIC_MAP.delete(`chal:${verifyId}`);
+    await env.TOPIC_MAP.delete(`user_challenge:${state.userId}`);
     if (state.stickerMessageId && cq.message?.chat?.id) {
       await tgCall(env, 'deleteMessage', {
         chat_id: cq.message.chat.id,
@@ -1453,7 +2284,10 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
       }).catch(() => {});
     }
 
-    await tgCall(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '✅ 验证通过！现在可以发消息啦 🌸' });
+    await tgCall(env, 'answerCallbackQuery', {
+      callback_query_id: cq.id,
+      text: '✅ 验证通过！现在可以发消息啦 🌸',
+    }).catch(() => {});
     const hasPending = Array.isArray(state.pending) && state.pending.length > 0;
     const doneText = hasPending
       ? '✅ <b>人机验证已通过！</b>您的消息已自动送达给主人，请耐心等待回复（也可继续直接打字补充）🌸'
@@ -1534,7 +2368,8 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
       text: toastLabels[action] || '操作成功',
     });
     if (cq.message) {
-      const replyMarkup = buildVisitorModerationKeyboard(env, requestOrigin, detail);
+      const isGroupChat = cq.message.chat?.type !== 'private';
+      const replyMarkup = buildVisitorModerationKeyboard(env, requestOrigin, detail, { isGroup: isGroupChat });
       const isMediaCard = Array.isArray(cq.message.photo) && cq.message.photo.length > 0;
       if (isMediaCard) {
         const caption = buildVisitorCardCaption(detail);
@@ -1571,6 +2406,56 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
     return;
   }
 
+  // 3b. Admin probation review buttons: rv:ok:<uid> / rv:ban:<uid>
+  if (data.startsWith('rv:')) {
+    const isAdmin = await isUserAdmin(env, cq.from.id, tgCall);
+    if (!isAdmin) {
+      await tgCall(env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: '仅管理员可执行此操作',
+        show_alert: true,
+      });
+      return;
+    }
+    const [, op, uid] = data.split(':');
+    const action = op === 'ok' ? 'approve' : op === 'ban' ? 'ban' : '';
+    if (!action || !/^\d+$/.test(uid || '')) {
+      await tgCall(env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: '参数无效',
+      }).catch(() => {});
+      return;
+    }
+    const res = await reviewPendingVisitor(env, requestOrigin, uid, action, config);
+    if (res.alreadyHandled) {
+      await tgCall(env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: '已处理',
+      }).catch(() => {});
+      if (cq.message) {
+        await tgCall(env, 'editMessageReplyMarkup', {
+          chat_id: cq.message.chat.id,
+          message_id: cq.message.message_id,
+          reply_markup: { inline_keyboard: [] },
+        }).catch(() => {});
+      }
+      return;
+    }
+    const doneLabel = action === 'approve' ? '✅ 已放行' : '🚫 已拉黑';
+    await tgCall(env, 'answerCallbackQuery', {
+      callback_query_id: cq.id,
+      text: doneLabel,
+    }).catch(() => {});
+    if (cq.message) {
+      await tgCall(env, 'editMessageText', {
+        chat_id: cq.message.chat.id,
+        message_id: cq.message.message_id,
+        text: doneLabel,
+      }).catch(() => {});
+    }
+    return;
+  }
+
   // 4. Admin quick-enable sticker quiz mode button: cfg:mode:sticker_quiz
   if (data === 'cfg:mode:sticker_quiz') {
     const isAdmin = await isUserAdmin(env, cq.from.id, tgCall);
@@ -1590,6 +2475,49 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
       text: '🎭 已切换为「表情包看图猜题」验证模式！',
       show_alert: true,
     });
+    return;
+  }
+
+  // 5. Admin quick-remove playlist track button: mus:rm:<trackId>
+  if (data.startsWith('mus:rm:')) {
+    const canManageMusic = await isMusicOwner(env, cq.from.id);
+    if (!canManageMusic) {
+      await tgCall(env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: '仅站长本人可执行此操作',
+        show_alert: true,
+      });
+      return;
+    }
+    const trackId = data.slice('mus:rm:'.length).trim().toLowerCase();
+    const removed = await removeMusicTrack(env, trackId);
+    if (!removed) {
+      await tgCall(env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: '该曲目已不在歌单中',
+      }).catch(() => {});
+      if (cq.message) {
+        await tgCall(env, 'editMessageReplyMarkup', {
+          chat_id: cq.message.chat.id,
+          message_id: cq.message.message_id,
+          reply_markup: { inline_keyboard: [] },
+        }).catch(() => {});
+      }
+      return;
+    }
+    await tgCall(env, 'answerCallbackQuery', {
+      callback_query_id: cq.id,
+      text: '🗑️ 已从面板歌单移出',
+    }).catch(() => {});
+    if (cq.message) {
+      await tgCall(env, 'editMessageText', {
+        chat_id: cq.message.chat.id,
+        message_id: cq.message.message_id,
+        text: `🗑️ <b>已从面板歌单移出</b>：${escapeHtml(removed.title)}`,
+        parse_mode: 'HTML',
+      }).catch(() => {});
+    }
+    return;
   }
 }
 
@@ -1688,31 +2616,15 @@ async function handleBindInboxCommand(env, requestOrigin, msg) {
   await saveBoundSupergroupId(env, chatId);
 
   // Automatically register topic moderation commands in this group & admin commands in binder's private chat
+  const bindCfg = await loadPanelConfig(env).catch(() => ({}));
+  const { supergroupAdminCommands, adminPrivateCommands } = buildBotCommandSets(bindCfg);
   await Promise.all([
     tgCall(env, 'setMyCommands', {
-      commands: [
-        { command: 'info', description: '查看当前话题访客资料与媒体统计' },
-        { command: 'del', description: '撤回发给访客的上一条或引用消息' },
-        { command: 'ban', description: '拉黑当前话题访客' },
-        { command: 'unban', description: '解除拉黑' },
-        { command: 'trust', description: '设为永久信任（免验证）' },
-        { command: 'reset', description: '重置访客验证状态' },
-        { command: 'close', description: '结束当前对话' },
-        { command: 'open', description: '重新开启对话' },
-        { command: 'unbind', description: '解绑当前通知群' },
-        { command: 'panel', description: '打开个人面板小程序' },
-      ],
+      commands: supergroupAdminCommands,
       scope: { type: 'chat_administrators', chat_id: Number(chatId) },
     }).catch(() => {}),
     tgCall(env, 'setMyCommands', {
-      commands: [
-        { command: 'start', description: '打开个人面板与欢迎页' },
-        { command: 'panel', description: '打开个人面板小程序' },
-        { command: 'set', description: '设动态贴纸徽章（跟贴纸链接或直接发贴纸）' },
-        { command: 'add', description: '添加表情包看图验证题（发贴纸再贴题目）' },
-        { command: 'resetbadge', description: '恢复默认玫瑰徽章' },
-        { command: 'cancel', description: '取消当前录入' },
-      ],
+      commands: adminPrivateCommands,
       scope: { type: 'chat', chat_id: Number(uid) },
     }).catch(() => {}),
   ]);
@@ -1735,7 +2647,153 @@ async function handleBindInboxCommand(env, requestOrigin, msg) {
   });
 }
 
+function extractReactionChoice(newReaction = []) {
+  const list = Array.isArray(newReaction) ? newReaction : [];
+  let lastEmoji = '';
+  let hasNonStandard = false;
+  for (const item of list) {
+    if (item?.type === 'emoji' && typeof item.emoji === 'string' && item.emoji) {
+      lastEmoji = item.emoji;
+    } else if (item?.type === 'custom_emoji' || item?.type === 'paid') {
+      hasNonStandard = true;
+    }
+  }
+  return {
+    syncEmoji: lastEmoji,
+    panelReaction: lastEmoji || (hasNonStandard ? '✨' : ''),
+  };
+}
+
+/**
+ * Synchronizes Telegram emoji reactions bidirectionally between visitor private chat and
+ * admin inbox (Forum Topic or Bot DM push), and records them in `history:{uid}.messages`.
+ * Never guesses unknown message IDs; swallows all `setMessageReaction` errors silently.
+ */
+export async function handleMessageReaction(env, reaction) {
+  try {
+    if ((!env?.TOPIC_MAP && !env?.DB) || !env?.BOT_TOKEN || !reaction?.chat?.id) return;
+    if (reaction.user?.is_bot) return;
+
+    const messageId = Number(reaction.message_id);
+    if (!Number.isInteger(messageId) || messageId <= 0) return;
+
+    const chatType = reaction.chat.type;
+    const chatIdStr = String(reaction.chat.id);
+    const { syncEmoji, panelReaction } = extractReactionChoice(reaction.new_reaction);
+    const tgReactionPayload = syncEmoji ? [{ type: 'emoji', emoji: syncEmoji }] : [];
+
+    const supergroupId = await resolveSupergroupId(env);
+    const inboxMode = await resolveInboxMode(env, supergroupId);
+    const ownerId = getOwnerChatId(env);
+
+    // Direction A & Direction B (DM mode): private chat reactions
+    if (chatType === 'private') {
+      // Direction B (DM mode): owner reacting to a copied visitor message in Bot DM
+      if (inboxMode === 'dm' && ownerId && chatIdStr === ownerId) {
+        if (reaction.user?.id && String(reaction.user.id) !== ownerId) return;
+        const dmEntry = await lookupDmMessageEntry(env, messageId);
+        // Legacy plain-uid `dmmap`, header cards, and owner replies have no `pmMessageId` -> skip safely
+        if (!dmEntry?.uid || !dmEntry.pmMessageId) return;
+
+        await tgCall(env, 'setMessageReaction', {
+          chat_id: Number(dmEntry.uid),
+          message_id: dmEntry.pmMessageId,
+          reaction: tgReactionPayload,
+        }).catch(() => {});
+        await updateVisitorMessageReaction(env, dmEntry.uid, dmEntry.pmMessageId, 'owner', panelReaction).catch(
+          () => {}
+        );
+        if (panelReaction) {
+          await markVisitorRead(env, dmEntry.uid).catch(() => {});
+        }
+        return;
+      }
+
+      // Direction A: visitor reacting in private chat with the bot
+      if (inboxMode === 'off') return;
+      const actorUid = reaction.user?.id ? String(reaction.user.id) : chatIdStr;
+      if (await isUserAdmin(env, actorUid, tgCall)) return;
+      if (env.TOPIC_MAP && (await env.TOPIC_MAP.get(`banned:${chatIdStr}`)) === '1') return;
+      // Each synced reaction costs a Telegram call and a history write; cap toggling so a visitor
+      // can't burn the KV free-tier write quota by flipping reactions on and off.
+      if (!(await checkRateLimit(env, `rl:react:${chatIdStr}`, VISITOR_REACTION_LIMIT_PER_MIN, 60))) return;
+
+      const matched = await getStore(env).findPmEntry(chatIdStr, messageId);
+      if (!matched) return; // Never guess message mapping
+
+      let targetChatId = '';
+      let targetMsgId = 0;
+
+      // Topic message IDs only count while the group they were recorded in is still bound
+      const sameGroup = Boolean(supergroupId) && String(matched.topicChatId || '') === String(supergroupId);
+      if (matched.sender === 'admin') {
+        if (sameGroup && Number(matched.topicMsgId) > 0) {
+          targetChatId = supergroupId;
+          targetMsgId = Number(matched.topicMsgId);
+        } else if (ownerId && Number(matched.dmMsgId) > 0) {
+          targetChatId = ownerId;
+          targetMsgId = Number(matched.dmMsgId);
+        }
+      } else if (matched.sender === 'visitor') {
+        if (inboxMode === 'topic' && sameGroup && Number(matched.topicCopyId) > 0) {
+          targetChatId = supergroupId;
+          targetMsgId = Number(matched.topicCopyId);
+        } else if (inboxMode === 'dm' && ownerId && Number(matched.dmCopyId) > 0) {
+          targetChatId = ownerId;
+          targetMsgId = Number(matched.dmCopyId);
+        }
+      }
+
+      // No known counterpart on the owner's side (panel-only reply in DM mode, legacy entry, or a
+      // topic from a previously bound group): skip the mirror, but still show it in the panel.
+      if (targetChatId && Number.isInteger(targetMsgId) && targetMsgId > 0) {
+        await tgCall(env, 'setMessageReaction', {
+          chat_id: Number(targetChatId),
+          message_id: targetMsgId,
+          reaction: tgReactionPayload,
+        }).catch(() => {});
+      }
+      await updateVisitorMessageReaction(env, chatIdStr, messageId, 'visitor', panelReaction).catch(() => {});
+      return;
+    }
+
+    // Direction B (Topic mode): admin reacting to a copied visitor message in the bound supergroup
+    if (
+      (chatType === 'supergroup' || chatType === 'group') &&
+      supergroupId &&
+      chatIdStr === String(supergroupId)
+    ) {
+      if (!reaction.user?.id) return;
+      if (!(await isUserAdmin(env, reaction.user.id, tgCall))) return;
+
+      const mapping = await getStore(env).getTopicMap(supergroupId, messageId);
+      // Message IDs are per chat: a mapping written for a previously bound group must never be
+      // applied to the same ID in the current group (it would react on an unrelated visitor's message).
+      if (!mapping?.uid || !mapping.pmMessageId) return;
+      const targetUid = mapping.uid;
+      const targetPmId = mapping.pmMessageId;
+
+      await tgCall(env, 'setMessageReaction', {
+        chat_id: Number(targetUid),
+        message_id: targetPmId,
+        reaction: tgReactionPayload,
+      }).catch(() => {});
+      await updateVisitorMessageReaction(env, targetUid, targetPmId, 'owner', panelReaction).catch(() => {});
+      if (panelReaction) {
+        await markVisitorRead(env, targetUid).catch(() => {});
+      }
+    }
+  } catch {
+    // Reaction sync is strictly best-effort and must never disrupt webhook handling
+  }
+}
+
 export async function handleTelegramUpdate(update, env, requestOrigin) {
+  if (update.message_reaction) {
+    await handleMessageReaction(env, update.message_reaction);
+    return;
+  }
+
   const config = await loadPanelConfig(env);
 
   if (update.callback_query) {
@@ -1754,7 +2812,12 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
     if (!isAdmin && !isBanned && verified !== 'trusted') {
       const risk = assessIncomingRisk(edited, config.pmBot);
       if (risk.isBlockedKeyword || risk.hasLink || risk.reasons.includes('zero_width_obfuscation')) {
-        await recordBlockedSpam(env);
+        await recordBlockedSpam(env, config, {
+          reason: 'edit_guard',
+          user: edited.from,
+          detail: risk.matchedKeyword || (risk.hasLink ? 'link' : 'obfuscation'),
+          preview: edited.text || edited.caption || '',
+        });
         const activeGroupId = await resolveSupergroupId(env);
         const detail = await getVisitorDetail(env, uid, activeGroupId);
         if (detail?.thread_id && activeGroupId) {
@@ -1765,6 +2828,19 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
             parse_mode: 'HTML',
             reply_markup: buildVisitorModerationKeyboard(env, requestOrigin, detail),
           }).catch(() => {});
+        } else if (detail && (await resolveInboxMode(env, activeGroupId)) === 'dm') {
+          const ownerId = getOwnerChatId(env);
+          if (ownerId) {
+            const sentAlert = await tgCall(env, 'sendMessage', {
+              chat_id: Number(ownerId),
+              text: `⚠️ <b>拦截到编辑偷改广告行为</b>\n访客 ${escapeHtml(detail.displayName)} (<code>${escapeHtml(uid)}</code>) 编辑了历史消息并插入可疑内容（<code>${escapeHtml(risk.reasons.join(', '))}</code>），已自动拦截。`,
+              parse_mode: 'HTML',
+              reply_markup: buildVisitorModerationKeyboard(env, requestOrigin, detail, { isGroup: false }),
+            }).catch(() => null);
+            if (sentAlert?.result?.message_id) {
+              await saveDmMessageMap(env, sentAlert.result.message_id, uid).catch(() => {});
+            }
+          }
         }
       }
     }
@@ -1788,7 +2864,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
   if (chatType === 'group' || chatType === 'supergroup') {
     const parsed = extractCommand(msg.text || '');
     if (!parsed) return;
-    const myBot = (env.BOT_USERNAME || '').replace(/^@/, '').toLowerCase();
+    const myBot = (env.BOT_USERNAME || config.botUsername || '').replace(/^@/, '').toLowerCase();
     if (parsed.mention && myBot && parsed.mention !== myBot) return;
 
     if (parsed.cmd === 'bind') {
@@ -1807,10 +2883,68 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
   if (chatType === 'private') {
     const uid = String(msg.from.id);
     const parsed = extractCommand(msg.text || '');
+    const captionParsed = !parsed ? extractCommand(msg.caption || '') : null;
     const isAdmin = await isUserAdmin(env, msg.from.id, tgCall);
+    const inboxMode = await resolveInboxMode(env, supergroupId);
+
+    // Admin custom wallpaper command (`/setbg`, `/setbg clear|off`, or photo with caption `/setbg`)
+    // Evaluated BEFORE DM-push reply relay & music capture so `/setbg` is never forwarded to visitors.
+    const setBgCmd = parsed?.cmd === 'setbg' ? parsed : captionParsed?.cmd === 'setbg' ? captionParsed : null;
+    if (isAdmin && setBgCmd) {
+      const arg = String(setBgCmd.args || '').trim().toLowerCase();
+      if (arg === 'clear' || arg === 'off' || arg === 'reset') {
+        await env.TOPIC_MAP.delete(`await_wallpaper:${uid}`);
+        await savePanelConfig(
+          env,
+          { ui: { wallpaper: { mode: 'off', clearFile: true } } },
+          { allowServerWallpaper: true }
+        );
+        await tgCall(env, 'sendMessage', {
+          chat_id: msg.chat.id,
+          text: '🖼️ 已关闭并清除已上传的面板壁纸！',
+          reply_markup: {
+            inline_keyboard: [[buildPanelButton(env, requestOrigin, '🎫 打开面板查看', { isGroup: false })]],
+          },
+        });
+        return;
+      }
+
+      const extracted = extractWallpaperFromMessage(msg);
+      if (extracted?.error) {
+        await tgCall(env, 'sendMessage', {
+          chat_id: msg.chat.id,
+          text: `⚠️ ${extracted.error}`,
+        });
+        return;
+      }
+      if (extracted?.fileId) {
+        await env.TOPIC_MAP.delete(`await_wallpaper:${uid}`);
+        await applyCapturedWallpaper(env, requestOrigin, msg.chat.id, extracted, config);
+        return;
+      }
+
+      await env.TOPIC_MAP.delete(`await_badge:${uid}`);
+      await env.TOPIC_MAP.delete(`await_verify_quiz:${uid}`);
+      await env.TOPIC_MAP.put(`await_wallpaper:${uid}`, '1', { expirationTtl: 300 });
+      await tgCall(env, 'sendMessage', {
+        chat_id: msg.chat.id,
+        text: [
+          `🖼️ <b>设置面板自定义壁纸（5 分钟内有效）</b>`,
+          ``,
+          `请直接发送一张 <b>普通照片</b> 给我（推荐，Telegram 会自动压成高清省流图，手机滑起来最丝滑）；`,
+          `也支持发送 <b>≤ 8 MB</b> 的 JPG / PNG / WebP / AVIF 原图文件。`,
+          ``,
+          `<i>💡 也可回复任意图片发 <code>/setbg</code>，或发 <code>/setbg clear</code> 清除壁纸，<code>/cancel</code> 取消。</i>`,
+        ].join('\n'),
+        parse_mode: 'HTML',
+      });
+      return;
+    }
 
     // Admin badge capture commands (/set or /setbadge, /resetbadge)
     if (isAdmin && (parsed?.cmd === 'set' || parsed?.cmd === 'setbadge')) {
+      await env.TOPIC_MAP.delete(`await_wallpaper:${uid}`);
+      await env.TOPIC_MAP.delete(`await_verify_quiz:${uid}`);
       try {
         const captured = await extractStickersFromMessage(env, msg);
         if (captured) {
@@ -1862,6 +2996,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
     if (isAdmin && parsed?.cmd === 'cancel') {
       await env.TOPIC_MAP.delete(`await_badge:${uid}`);
       await env.TOPIC_MAP.delete(`await_verify_quiz:${uid}`);
+      await env.TOPIC_MAP.delete(`await_wallpaper:${uid}`);
       await tgCall(env, 'sendMessage', { chat_id: msg.chat.id, text: '已取消当前录入流程。' });
       return;
     }
@@ -1869,6 +3004,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
     // Admin 2-step custom sticker quiz builder (/add or /addverify)
     if (isAdmin && (parsed?.cmd === 'add' || parsed?.cmd === 'addverify')) {
       await env.TOPIC_MAP.delete(`await_badge:${uid}`);
+      await env.TOPIC_MAP.delete(`await_wallpaper:${uid}`);
       // 1-step shortcut: replying to a sticker with `/add 问题 | 正确 | 错1 | 错2 | 错3`
       let targetSticker = msg.reply_to_message?.sticker
         ? normalizeStickerObject(msg.reply_to_message.sticker)
@@ -2003,6 +3139,31 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
         return;
       }
 
+      const waitingWallpaper = await env.TOPIC_MAP.get(`await_wallpaper:${uid}`);
+      if (waitingWallpaper === '1') {
+        // Never swallow an owner's DM-mode reply to a visitor's forwarded message during the 5-min /setbg window
+        const repliedToVisitorDm =
+          msg.reply_to_message?.message_id &&
+          Boolean(await lookupDmMessageEntry(env, msg.reply_to_message.message_id).catch(() => null));
+        if (!repliedToVisitorDm) {
+          const extracted = extractWallpaperFromMessage(msg);
+          if (extracted?.error) {
+            await tgCall(env, 'sendMessage', {
+              chat_id: msg.chat.id,
+              text: `⚠️ ${extracted.error}`,
+            });
+            return;
+          }
+          if (extracted?.fileId) {
+            await env.TOPIC_MAP.delete(`await_wallpaper:${uid}`);
+            await applyCapturedWallpaper(env, requestOrigin, msg.chat.id, extracted, config);
+            return;
+          }
+          // Non-image plain message: exit /setbg wait so normal commands or replies are never blocked
+          await env.TOPIC_MAP.delete(`await_wallpaper:${uid}`);
+        }
+      }
+
       const waitingBadge = await env.TOPIC_MAP.get(`await_badge:${uid}`);
       if (waitingBadge === '1') {
         try {
@@ -2026,6 +3187,18 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
           return;
         }
       }
+
+      // Zero-command playlist capture: primary owner forwards/sends native audio directly to bot (non-reply, non-command).
+      // Restricting to the primary owner when ADMIN_IDS is configured preserves co-admin DM mode hints.
+      if (
+        msg.audio?.file_id &&
+        !msg.reply_to_message &&
+        !extractCommand(msg.caption || '') &&
+        (await isMusicOwner(env, msg.from.id))
+      ) {
+        await handleAdminAudioCapture(env, requestOrigin, msg);
+        return;
+      }
     }
 
     if (!isAdmin && (await env.TOPIC_MAP.get(`banned:${uid}`)) === '1') {
@@ -2034,11 +3207,50 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
 
     if (parsed) {
       if (parsed.cmd === 'start') {
+        if (inboxMode === 'dm' && uid === getOwnerChatId(env)) {
+          await clearOwnerUnreachable(env);
+        }
+        // Deep-link audio playback fallback (`/start song_<id>`) for visitors who haven't started the bot yet.
+        // Delivers the owner's public playlist audio directly without creating a visitor topic or nagging with captcha.
+        const songMatch = String(parsed.args || '')
+          .trim()
+          .match(/^song_([a-z0-9_]{4,24})$/i);
+        if (songMatch) {
+          const playRes = await sendMusicTrackToUser(env, requestOrigin, msg.from.id, songMatch[1], config, {
+            isAdmin,
+            fromStart: true,
+          });
+          if (!playRes.ok) {
+            if (playRes.rateLimited || playRes.banned) return;
+            const rows = [];
+            if (playRes.sourceUrl) {
+              rows.push([{ text: '📢 前往频道原帖收听', url: playRes.sourceUrl }]);
+            }
+            rows.push([buildPanelButton(env, requestOrigin, '✨ 打开个人面板', { isGroup: false })]);
+            await tgCall(env, 'sendMessage', {
+              chat_id: msg.chat.id,
+              text: playRes.notFound
+                ? '🎵 这首歌已从歌单下架或暂未开放，可以打开名片听听其他推荐～'
+                : `⚠️ ${escapeHtml(playRes.error || '音频发送失败，请稍后重试。')}`,
+              parse_mode: 'HTML',
+              reply_markup: { inline_keyboard: rows },
+            }).catch(() => {});
+          }
+          return;
+        }
+        // Record first-touch source attribution (`src_<channel>`) before verification so
+        // visitors who must verify first still retain their referral source.
+        if (!isAdmin && parsed.args && parsed.args.startsWith('src_')) {
+          const src = normalizeSourceParam(parsed.args);
+          if (src) {
+            await rememberPendingSource(env, uid, src).catch(() => {});
+          }
+        }
         const verified = await env.TOPIC_MAP.get(`verified:${uid}`);
         const needsVerify = await env.TOPIC_MAP.get(`needs_verify:${uid}`);
         const verifyMode =
           config.pmBot.verificationMode || (config.pmBot.enableVerification ? 'emoji' : 'off');
-        const mustVerifyNow = Boolean(supergroupId) && !isAdmin && verifyMode !== 'off' && (!verified || needsVerify);
+        const mustVerifyNow = inboxMode !== 'off' && !isAdmin && verifyMode !== 'off' && (!verified || needsVerify);
 
         if (mustVerifyNow) {
           // Every /start re-issues a challenge message; cap repeats so it cannot be used to spam the chat
@@ -2057,7 +3269,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
             return;
           }
 
-          const recForStart = await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null);
+          const recForStart = await getStore(env).getVisitor(uid);
           if (config.pmBot.enableCasCheck !== false && !recForStart?.casExempt) {
             const cas = await checkCasBlacklist(env, uid);
             if (cas.isSpammer) {
@@ -2066,7 +3278,13 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
                 incrementMsg: false,
                 lastPreview: '[命中 CAS 黑名单 · 已自动拦截]',
               }).catch(() => {});
-              await recordBlockedSpam(env);
+              await invalidateVisitorSummaryCache(env).catch(() => {});
+              await recordBlockedSpam(env, config, {
+                reason: 'cas',
+                user: msg.from,
+                detail: cas.offenses ? `${cas.offenses}x` : '',
+                preview: msg.text || '/start',
+              });
               return;
             }
           }
@@ -2078,7 +3296,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
         if (config.pmBot.enableStartWelcome !== false) {
           await handlePrivatePanelCommand(env, requestOrigin, msg, config, {
             isStart: true,
-            canChatNow: Boolean(supergroupId) && !isAdmin,
+            canChatNow: inboxMode !== 'off' && !isAdmin,
           });
         }
         return;
@@ -2098,10 +3316,44 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
       if (!isAdmin) return;
     }
 
-    if (!supergroupId) {
-      // No notification group bound yet: reply with the welcome card, honoring the /start toggles
+    // Owner reply / moderation handling in DM push mode (never forwards owner messages as visitor PMs).
+    // `dmmap:*` keys are the owner's private-chat message IDs, and Telegram numbers private-chat
+    // messages per conversation, so only the owner may resolve them; other admins would hit
+    // unrelated visitors' mappings.
+    if (isAdmin && inboxMode === 'dm') {
+      if (uid === getOwnerChatId(env)) {
+        await handleOwnerDmReply(env, requestOrigin, msg, config, parsed);
+      } else {
+        await notifyCoAdminInDmMode(env, msg);
+      }
+      return;
+    }
+
+    if (inboxMode === 'off') {
+      // No notification group or ADMIN_IDS configured yet: reply with the welcome card, honoring the /start toggles
       if (config.pmBot.enableStartWelcome !== false) {
         await handlePrivatePanelCommand(env, requestOrigin, msg, config, { isStart: true });
+      }
+      return;
+    }
+
+    const verified = await env.TOPIC_MAP.get(`verified:${uid}`);
+    const isTrusted = verified === 'trusted';
+
+    // Layer 2 & 4: Evaluate de-obfuscated keyword blocklist BEFORE rate-limit KV writes so
+    // blocked-keyword floods can never exhaust Cloudflare's free daily KV write quota.
+    const risk = !isAdmin && !isTrusted ? assessIncomingRisk(msg, config.pmBot) : null;
+    if (risk?.isBlockedKeyword) {
+      const kwMuted = await env.TOPIC_MAP.get(`kw_spam_cool:${uid}`);
+      if (!kwMuted) {
+        const cooldownMins = Math.max(1, Number(config.pmBot.cooldownMinutes || 10));
+        await env.TOPIC_MAP.put(`kw_spam_cool:${uid}`, '1', { expirationTtl: cooldownMins * 60 }).catch(() => {});
+        await recordBlockedSpam(env, config, {
+          reason: 'keyword',
+          user: msg.from,
+          detail: risk.matchedKeyword || '',
+          preview: msg.text || msg.caption || '',
+        });
       }
       return;
     }
@@ -2109,7 +3361,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
     const allowed = await checkRateLimit(env, `rl:msg:${uid}`, 40, 60);
     if (!allowed) return;
 
-    const rec = await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null);
+    const rec = await getStore(env).getVisitor(uid);
     if (rec?.closed) {
       await tgCall(env, 'sendMessage', {
         chat_id: msg.chat.id,
@@ -2118,17 +3370,8 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
       return;
     }
 
-    const verified = await env.TOPIC_MAP.get(`verified:${uid}`);
     const needsVerify = await env.TOPIC_MAP.get(`needs_verify:${uid}`);
     const verifyMode = config.pmBot.verificationMode || (config.pmBot.enableVerification ? 'emoji' : 'off');
-    const isTrusted = verified === 'trusted';
-
-    // Layer 2 & 4: Evaluate de-obfuscated keyword blocklist & risk signals (<1ms local CPU)
-    const risk = !isAdmin && !isTrusted ? assessIncomingRisk(msg, config.pmBot) : null;
-    if (risk?.isBlockedKeyword) {
-      await recordBlockedSpam(env);
-      return;
-    }
 
     if (!isAdmin && verifyMode !== 'off' && (!verified || needsVerify)) {
       // Short-circuit cooldown before external CAS lookup to save subrequests under spam bursts
@@ -2155,12 +3398,23 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
             incrementMsg: false,
             lastPreview: '[命中 CAS 黑名单 · 已自动拦截]',
           }).catch(() => {});
-          await recordBlockedSpam(env);
+          await invalidateVisitorSummaryCache(env).catch(() => {});
+          await recordBlockedSpam(env, config, {
+            reason: 'cas',
+            user: msg.from,
+            detail: cas.offenses ? `${cas.offenses}x` : '',
+            preview: msg.text || msg.caption || '',
+          });
           return;
         }
       }
       await startVerificationChallenge(env, requestOrigin, msg, config, risk);
       return;
+    }
+
+    if (!isAdmin && !isTrusted) {
+      const held = await checkAndApplyProbation(env, requestOrigin, msg, config);
+      if (held) return;
     }
 
     await processVisitorMessage(env, requestOrigin, msg, config);
@@ -2171,7 +3425,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
  * Initiates private chat / verification right from the Mini App `[发私信]` button
  * so collapsing the WebApp drops the visitor directly onto an active verification prompt or input box.
  */
-export async function initiateChatFromMiniApp(env, requestOrigin, tgUser, config = null) {
+export async function initiateChatFromMiniApp(env, requestOrigin, tgUser, config = null, options = {}) {
   if (!env.BOT_TOKEN || !tgUser?.id) {
     return { ok: false, needsDeepLink: true };
   }
@@ -2186,13 +3440,34 @@ export async function initiateChatFromMiniApp(env, requestOrigin, tgUser, config
     return { ok: true, needsDeepLink: false };
   }
 
-  const supergroupId = await resolveSupergroupId(env);
+  const incomingSource = normalizeSourceParam(options?.source || '');
+  if (!isAdmin && incomingSource) {
+    await rememberPendingSource(env, uid, incomingSource).catch(() => {});
+  }
+
+  const inboxMode = await resolveInboxMode(env);
   const verified = env.TOPIC_MAP ? await env.TOPIC_MAP.get(`verified:${uid}`) : null;
   const needsVerify = env.TOPIC_MAP ? await env.TOPIC_MAP.get(`needs_verify:${uid}`) : null;
   const verifyMode = cfg.pmBot.verificationMode || (cfg.pmBot.enableVerification ? 'emoji' : 'off');
-  const mustVerify = Boolean(supergroupId) && !isAdmin && verifyMode !== 'off' && (!verified || needsVerify);
+  const mustVerify = inboxMode !== 'off' && !isAdmin && verifyMode !== 'off' && (!verified || needsVerify);
 
   try {
+    // Inbox off (no group bound, no ADMIN_IDS): messages would not reach anyone, so don't invite them
+    if (inboxMode === 'off' && !isAdmin) {
+      const offCdKey = `pm_prompt_cd:${uid}`;
+      const alreadyNotified = env.TOPIC_MAP ? await env.TOPIC_MAP.get(offCdKey) : null;
+      if (!alreadyNotified) {
+        await tgCall(env, 'sendMessage', {
+          chat_id: Number(tgUser.id),
+          text: '🌸 站长暂未开启私信功能，暂时无法通过这里留言，可以先通过名片上的其他方式联系哦。',
+        });
+        if (env.TOPIC_MAP) {
+          await env.TOPIC_MAP.put(offCdKey, '1', { expirationTtl: 300 });
+        }
+      }
+      return { ok: true, needsDeepLink: false, triggeredVerification: false, inboxOff: true };
+    }
+
     if (mustVerify) {
       await startVerificationChallenge(
         env,
@@ -2250,6 +3525,43 @@ export async function resolveBotUsername(env, config = null) {
   }
 }
 
+/**
+ * Auto-upgrades existing Webhooks to subscribe to `message_reaction` without requiring
+ * existing deployments to re-run `/setup`. Strictly refuses to call `setWebhook` when
+ * `WEBHOOK_SECRET` is unset so secret_token verification is never accidentally dropped.
+ */
+export async function ensureWebhookReactionSubscription(env) {
+  if (!env?.BOT_TOKEN || !env?.TOPIC_MAP) return { skipped: true, reason: 'missing_env' };
+  const rev = await env.TOPIC_MAP.get(WEBHOOK_UPDATES_REV_KEY).catch(() => null);
+  if (rev === WEBHOOK_UPDATES_REV) {
+    return { skipped: true, reason: 'already_synced' };
+  }
+  if (!env.WEBHOOK_SECRET) {
+    return { skipped: true, reason: 'no_webhook_secret' };
+  }
+  try {
+    const info = await tgCall(env, 'getWebhookInfo', {});
+    const currentUrl = String(info?.result?.url || '').trim();
+    if (!currentUrl) {
+      return { skipped: true, reason: 'no_webhook_url' };
+    }
+    const allowed = Array.isArray(info?.result?.allowed_updates) ? info.result.allowed_updates : [];
+    if (!allowed.includes('message_reaction')) {
+      await tgCall(env, 'setWebhook', {
+        url: currentUrl,
+        allowed_updates: WEBHOOK_ALLOWED_UPDATES,
+        secret_token: env.WEBHOOK_SECRET,
+      });
+      await env.TOPIC_MAP.put(WEBHOOK_UPDATES_REV_KEY, WEBHOOK_UPDATES_REV);
+      return { ok: true, updated: true, url: currentUrl };
+    }
+    await env.TOPIC_MAP.put(WEBHOOK_UPDATES_REV_KEY, WEBHOOK_UPDATES_REV);
+    return { ok: true, updated: false, url: currentUrl };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'webhook_sync_failed' };
+  }
+}
+
 export async function syncTelegramBotSurface(env, requestOrigin, config = null, options = {}) {
   if (!env.BOT_TOKEN) return { ok: false };
   const { persistUsername = true } = options;
@@ -2275,22 +3587,9 @@ export async function syncTelegramBotSurface(env, requestOrigin, config = null, 
     }));
   }
 
-  // 3. Sync private & group command menus
-  const privateCommands = [
-    { command: 'start', description: '开始联系主人 / 人机验证' },
-    { command: 'panel', description: '打开个人面板小程序' },
-  ];
-  const groupCommands = [
-    { command: 'panel', description: '打开个人面板小程序' },
-    { command: 'me', description: '查看我的个人票根' },
-  ];
-  if (cfg.community?.enableCheckin) {
-    privateCommands.push({ command: 'checkin', description: '每日签到领积分' });
-    groupCommands.push(
-      { command: 'checkin', description: '群内每日签到领积分' },
-      { command: 'rank', description: '查看群积分排行榜' }
-    );
-  }
+  // 3. Sync private & group command menus (shared source of truth with /bind)
+  const { privateCommands, groupCommands, adminPrivateCommands, supergroupAdminCommands } =
+    buildBotCommandSets(cfg);
 
   results.privateCommands = await tgCall(env, 'setMyCommands', {
     commands: privateCommands,
@@ -2300,14 +3599,6 @@ export async function syncTelegramBotSurface(env, requestOrigin, config = null, 
     commands: groupCommands,
     scope: { type: 'all_group_chats' },
   }).catch((e) => ({ error: e.message }));
-
-  const adminPrivateCommands = [
-    ...privateCommands,
-    { command: 'set', description: '设动态贴纸徽章（跟贴纸链接或直接发贴纸）' },
-    { command: 'add', description: '添加表情包看图验证题（发贴纸再贴题目）' },
-    { command: 'resetbadge', description: '恢复默认玫瑰票根徽章' },
-    { command: 'cancel', description: '取消当前录入' },
-  ];
 
   const adminIdSet = parseAdminIds(env);
   const supergroupId = await resolveSupergroupId(env);
@@ -2321,18 +3612,7 @@ export async function syncTelegramBotSurface(env, requestOrigin, config = null, 
       // Ignore
     }
     results.supergroupAdminCommands = await tgCall(env, 'setMyCommands', {
-      commands: [
-        { command: 'info', description: '查看当前话题访客资料与媒体统计' },
-        { command: 'del', description: '撤回发给访客的上一条或引用消息' },
-        { command: 'ban', description: '拉黑当前话题访客' },
-        { command: 'unban', description: '解除拉黑' },
-        { command: 'trust', description: '设为永久信任（免验证）' },
-        { command: 'reset', description: '重置访客验证状态' },
-        { command: 'close', description: '结束当前对话' },
-        { command: 'open', description: '重新开启对话' },
-        { command: 'unbind', description: '解绑当前通知群' },
-        { command: 'panel', description: '打开个人面板小程序' },
-      ],
+      commands: supergroupAdminCommands,
       scope: { type: 'chat_administrators', chat_id: Number(supergroupId) },
     }).catch((e) => ({ error: e.message }));
   }
@@ -2359,6 +3639,9 @@ export async function syncTelegramBotSurface(env, requestOrigin, config = null, 
       : { type: 'default' },
   }).catch((e) => ({ error: e.message }));
 
+  // 5. Auto-upgrade legacy Webhooks to subscribe to `message_reaction` (guarded by WEBHOOK_SECRET & KV rev flag)
+  results.webhookReactions = await ensureWebhookReactionSubscription(env);
+
   return { ok: true, results };
 }
 
@@ -2367,7 +3650,7 @@ export async function syncTelegramBotSurface(env, requestOrigin, config = null, 
  * directly to the visitor in private chat, while silently mirroring into the Forum Supergroup Topic
  * (if bound) and archiving into `history:<uid>` so Mini App and Telegram Topics stay 100% synced.
  */
-export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid, payload = {}) {
+export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid, payload = {}, options = {}) {
   const uid = String(targetUid || '').trim();
   if (!/^\d+$/.test(uid)) {
     throw new Error('无效的访客 UID');
@@ -2400,6 +3683,23 @@ export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid,
     }
   }
 
+  // The lookups the topic mirror needs (visitor record, bound group, the visitor message to quote)
+  // don't depend on delivering to the visitor, so they run while that Telegram call is in flight.
+  const prefetch = (async () => {
+    const [storedRec, groupId] = await Promise.all([
+      getStore(env).getVisitor(uid),
+      resolveSupergroupId(env),
+    ]);
+    const visitorRec = storedRec || { userId: uid };
+    const quoted =
+      groupId && visitorRec.thread_id
+        ? await findLatestVisitorTopicMessage(env, uid, visitorRec.thread_id).catch(() => null)
+        : null;
+    return { rec: visitorRec, supergroupId: groupId, quoted };
+  })();
+  // If delivery fails we never await the prefetch; don't let its rejection go unhandled.
+  prefetch.catch(() => {});
+
   let sentPm = null;
   try {
     if (photoFile) {
@@ -2422,69 +3722,91 @@ export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid,
     throw new Error(`发送失败（对方可能已停用或拉黑机器人）：${err.message}`);
   }
 
-  const rec = (await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, { userId: uid })) || { userId: uid };
+  const { rec, supergroupId, quoted } = await prefetch;
   if (rec.closed) {
     rec.closed = false;
-    await safePutJSON(env.TOPIC_MAP, `user:${uid}`, rec);
+    await getStore(env).putVisitor(uid, rec);
   }
 
-  // Silently mirror into the Admin Forum Supergroup Topic if bound
-  let topicMsgId = null;
-  const supergroupId = await resolveSupergroupId(env);
-  if (supergroupId) {
+  const pmMessageId = sentPm?.message_id || null;
+  const syntheticMsg = {
+    message_id: null,
+    text: photoFile ? '' : rawText.slice(0, 4000),
+    caption: photoFile ? rawText.slice(0, 1000) : '',
+    photo: Array.isArray(sentPm?.photo) ? sentPm.photo : null,
+  };
+
+  // Archive right away (the topic copy's ID is attached once the mirror exists), so the panel can
+  // confirm the send without waiting for the second Telegram round trip.
+  const exchanged = await recordVisitorExchange(env, uid, syntheticMsg, {
+    sender: 'admin',
+    pmMessageId,
+    topicMsgId: null,
+    incrementCount: true,
+    preview: previewTextOfMessage(syntheticMsg),
+  });
+
+  // Silently mirror into the Admin Forum Supergroup Topic if bound. Runs after the response when the
+  // caller passes `waitUntil` (the visitor already has the message; this is bookkeeping for the owner).
+  const mirrorToTopic = async () => {
+    let topicMsgId = null;
     try {
       const preview = photoFile ? rawText.slice(0, 80) || '[图片]' : rawText.slice(0, 80);
-      let { threadId } = await ensureVisitorTopic(
-        env,
-        requestOrigin,
-        {
-          id: Number(uid),
-          first_name: rec.first_name || rec.title || '',
-          last_name: rec.last_name || '',
-          username: rec.username || '',
-        },
-        preview
-      );
+      const topicUser = {
+        id: Number(uid),
+        first_name: rec.first_name || rec.title || '',
+        last_name: rec.last_name || '',
+        username: rec.username || '',
+      };
+      // Known topic: use it directly (skips ensureVisitorTopic's re-reads and its thread-map rewrite)
+      let threadId = rec.thread_id;
+      if (!threadId) {
+        ({ threadId } = await ensureVisitorTopic(env, requestOrigin, topicUser, preview));
+      }
 
-      const mirrorOnce = async (tid) => {
+      // The mirror is posted by the bot, like the visitor's own copied messages, so Telegram groups
+      // them under the same sender. A blockquote, plus a quote of the visitor message being answered,
+      // keeps the owner's panel replies visually distinct from what the visitor said (no text label).
+      const mirrorOnce = async (tid, quoteMsgId = null) => {
+        const replyPart = quoteMsgId
+          ? { reply_parameters: { message_id: quoteMsgId, allow_sending_without_reply: true } }
+          : {};
         if (photoFile && Array.isArray(sentPm?.photo) && sentPm.photo.length > 0) {
           const largestId = sentPm.photo[sentPm.photo.length - 1].file_id;
           return tgCall(env, 'sendPhoto', {
             chat_id: supergroupId,
             message_thread_id: tid,
             photo: largestId,
-            caption: rawText ? `📱 [面板回复] ${rawText}`.slice(0, 1024) : '📱 [面板发出图片]',
+            ...(rawText
+              ? { caption: `<blockquote>${escapeHtml(rawText.slice(0, 900))}</blockquote>`, parse_mode: 'HTML' }
+              : {}),
             disable_notification: true,
+            ...replyPart,
           });
         }
         return tgCall(env, 'sendMessage', {
           chat_id: supergroupId,
           message_thread_id: tid,
-          text: `📱 [面板回复]\n${rawText}`.slice(0, 4096),
+          text: `<blockquote>${escapeHtml(rawText.slice(0, 3800))}</blockquote>`,
+          parse_mode: 'HTML',
           disable_notification: true,
+          ...replyPart,
         });
       };
 
       try {
-        const mirrored = await mirrorOnce(threadId);
+        // The prefetched quote belongs to the record's topic; never quote into a different topic.
+        const quoteId = threadId === rec.thread_id ? quoted?.topicMsgId || null : null;
+        const mirrored = await mirrorOnce(threadId, quoteId);
         topicMsgId = mirrored?.result?.message_id || null;
       } catch (topicErr) {
         if (/thread not found|topic_deleted|message thread not found/i.test(String(topicErr.message))) {
-          const latestRec = (await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, {})) || {};
+          const store = getStore(env);
+          const latestRec = (await store.getVisitor(uid)) || { userId: uid };
           delete latestRec.thread_id;
-          await safePutJSON(env.TOPIC_MAP, `user:${uid}`, latestRec);
+          await store.putVisitor(uid, latestRec);
           await env.TOPIC_MAP.delete(`thread:${threadId}`);
-          ({ threadId } = await ensureVisitorTopic(
-            env,
-            requestOrigin,
-            {
-              id: Number(uid),
-              first_name: rec.first_name || rec.title || '',
-              last_name: rec.last_name || '',
-              username: rec.username || '',
-            },
-            preview
-          ));
+          ({ threadId } = await ensureVisitorTopic(env, requestOrigin, topicUser, preview));
           const mirroredRetry = await mirrorOnce(threadId);
           topicMsgId = mirroredRetry?.result?.message_id || null;
         }
@@ -2492,21 +3814,20 @@ export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid,
     } catch {
       // Non-fatal: visitor already received the message in private chat
     }
-  }
-
-  const syntheticMsg = {
-    message_id: topicMsgId,
-    text: photoFile ? '' : rawText.slice(0, 4000),
-    caption: photoFile ? rawText.slice(0, 1000) : '',
-    photo: Array.isArray(sentPm?.photo) ? sentPm.photo : null,
+    if (!topicMsgId || !pmMessageId) return;
+    const attached = await attachTopicMirror(env, uid, pmMessageId, topicMsgId, supergroupId).catch(() => true);
+    // Recalled before the mirror landed: the archive entry is gone, so remove the orphaned copy too
+    if (!attached) {
+      await tgCall(env, 'deleteMessage', { chat_id: supergroupId, message_id: topicMsgId }).catch(() => {});
+    }
   };
-
-  const exchanged = await recordVisitorExchange(env, uid, syntheticMsg, {
-    sender: 'admin',
-    pmMessageId: sentPm?.message_id || null,
-    incrementCount: true,
-    preview: previewTextOfMessage(syntheticMsg),
-  });
+  if (supergroupId) {
+    if (typeof options.waitUntil === 'function') {
+      options.waitUntil(mirrorToTopic().catch(() => {}));
+    } else {
+      await mirrorToTopic();
+    }
+  }
 
   const visitor = await getVisitorDetail(env, uid, supergroupId);
   return {
@@ -2525,4 +3846,222 @@ function sniffSupportedImage(b) {
     b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
     b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50;
   return isJpeg || isPng || isGif || isWebp;
+}
+
+export function formatTrackDuration(seconds = 0) {
+  const total = Math.round(Number(seconds) || 0);
+  if (!Number.isFinite(total) || total <= 0) return '';
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+export function extractMusicTrackFromMessage(msg) {
+  const audio = msg?.audio;
+  if (!audio || typeof audio !== 'object' || !audio.file_id) return null;
+  const fileId = String(audio.file_id || '').trim().slice(0, 256);
+  if (!fileId) return null;
+  const fileUniqueId = String(audio.file_unique_id || '').trim().slice(0, 128);
+  const rawTitle = String(audio.title || '').trim();
+  const rawFileName = String(audio.file_name || '')
+    .trim()
+    .replace(/\.(mp3|flac|m4a|ogg|oga|opus|wav|aac|wma|alac|aiff)$/i, '')
+    .trim();
+  const title = (rawTitle || rawFileName || '未命名音频').slice(0, 80);
+  const performer = String(audio.performer || '').trim().slice(0, 60);
+  const rawDur = Number(audio.duration);
+  const duration = Number.isFinite(rawDur) && rawDur > 0 ? Math.min(Math.round(rawDur), 86400) : 0;
+
+  let sourceUrl = '';
+  let sourceTitle = '';
+  if (msg.forward_origin?.type === 'channel') {
+    const uname = String(msg.forward_origin.chat?.username || '').trim();
+    const msgId = Number(msg.forward_origin.message_id);
+    const candidate = uname && Number.isSafeInteger(msgId) && msgId > 0 ? `https://t.me/${uname}/${msgId}` : '';
+    sourceUrl = normalizeMusicSourceUrl(candidate);
+    if (sourceUrl) {
+      sourceTitle = String(msg.forward_origin.chat?.title || '').trim().slice(0, 60);
+    }
+  } else if (msg.forward_from_chat?.type === 'channel') {
+    const uname = String(msg.forward_from_chat.username || '').trim();
+    const msgId = Number(msg.forward_from_message_id);
+    const candidate = uname && Number.isSafeInteger(msgId) && msgId > 0 ? `https://t.me/${uname}/${msgId}` : '';
+    sourceUrl = normalizeMusicSourceUrl(candidate);
+    if (sourceUrl) {
+      sourceTitle = String(msg.forward_from_chat.title || '').trim().slice(0, 60);
+    }
+  }
+
+  return {
+    fileId,
+    fileUniqueId,
+    title,
+    performer,
+    duration,
+    sourceUrl,
+    sourceTitle,
+  };
+}
+
+async function isMusicOwner(env, userId) {
+  const ownerId = getOwnerChatId(env);
+  if (ownerId) return String(userId) === ownerId;
+  return isUserAdmin(env, userId, tgCall);
+}
+
+async function handleAdminAudioCapture(env, requestOrigin, msg) {
+  const extracted = extractMusicTrackFromMessage(msg);
+  if (!extracted) return;
+
+  const { track, updatedExisting, total, trimmed, enabled } = await upsertMusicTrack(
+    env,
+    extracted,
+    () => randomId(8)
+  );
+
+  const durStr = formatTrackDuration(track.duration);
+  const metaLine = [
+    `<b>${escapeHtml(track.title)}</b>`,
+    track.performer ? escapeHtml(track.performer) : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const lines = [
+    updatedExisting
+      ? `🎵 <b>已置顶更新面板歌单</b>（共 ${total} 首）`
+      : `🎵 <b>已加入面板歌单</b>（共 ${total} 首）`,
+    `${metaLine}${durStr ? ` <code>${durStr}</code>` : ''}`,
+  ];
+  if (track.sourceUrl) {
+    lines.push(
+      `📢 原帖：<a href="${escapeHtml(track.sourceUrl)}">${escapeHtml(track.sourceTitle || '查看频道原帖')}</a>`
+    );
+  }
+  if (trimmed) {
+    lines.push(`<i>歌单已满 ${MAX_MUSIC_TRACKS} 首，最早收录的 1 首已自动移出。</i>`);
+  }
+  if (enabled === false) {
+    lines.push(`<i>提示：当前面板歌单展示处于关闭状态，可在设置中重新开启。</i>`);
+  }
+
+  await tgCall(env, 'sendMessage', {
+    chat_id: msg.chat.id,
+    reply_to_message_id: msg.message_id,
+    text: lines.join('\n'),
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '🗑️ 移出歌单', callback_data: `mus:rm:${track.id}` },
+          buildPanelButton(env, requestOrigin, '✨ 查看名片', { isGroup: false }),
+        ],
+      ],
+    },
+  }).catch(() => {});
+}
+
+export async function sendMusicTrackToUser(
+  env,
+  requestOrigin,
+  targetUserId,
+  rawTrackId,
+  config = null,
+  options = {}
+) {
+  const { isAdmin = false, fromStart = false } = options;
+  const uid = String(targetUserId || '').trim();
+  const trackId = String(rawTrackId || '').trim().toLowerCase();
+  if (!/^[a-z0-9_]{4,24}$/.test(trackId)) {
+    return { ok: false, status: 400, notFound: true, error: '无效的曲目 ID' };
+  }
+
+  if (!isAdmin && /^\d+$/.test(uid) && env.TOPIC_MAP && (await env.TOPIC_MAP.get(`banned:${uid}`)) === '1') {
+    return { ok: false, status: 403, banned: true, error: '无法发送音频' };
+  }
+
+  const cfg = config || (await loadPanelConfig(env));
+  const music = cfg.music || { enabled: true, tracks: [] };
+  if (music.enabled === false && !isAdmin) {
+    return { ok: false, status: 404, notFound: true, error: '歌单暂未开放' };
+  }
+  const track = (music.tracks || []).find((t) => String(t.id || '').toLowerCase() === trackId);
+  if (!track || !track.fileId) {
+    return { ok: false, status: 404, notFound: true, error: '这首歌已从歌单下架啦' };
+  }
+
+  if (!env.BOT_TOKEN || !/^\d+$/.test(uid)) {
+    const botUsername = await resolveBotUsername(env, cfg);
+    return {
+      ok: true,
+      delivered: false,
+      needsDeepLink: true,
+      deepLink: botUsername ? `https://t.me/${botUsername}?start=song_${track.id}` : '',
+      sourceUrl: track.sourceUrl || '',
+    };
+  }
+
+  if (!(await checkRateLimit(env, `rl:music:${uid}`, 6, 60))) {
+    return { ok: false, status: 429, rateLimited: true, error: '点歌太快啦，请稍后再试' };
+  }
+
+  const captionLines = [
+    `🎵 <b>${escapeHtml(track.title)}</b>${track.performer ? ` — ${escapeHtml(track.performer)}` : ''}`,
+  ];
+  if (track.sourceUrl) {
+    captionLines.push(`📢 来源：${escapeHtml(track.sourceTitle || '公开频道')}`);
+  }
+
+  const inlineRows = [];
+  if (track.sourceUrl) {
+    inlineRows.push([{ text: '📢 查看频道原帖', url: track.sourceUrl }]);
+  }
+  if (fromStart) {
+    inlineRows.push([buildPanelButton(env, requestOrigin, '✨ 打开个人面板', { isGroup: false })]);
+  }
+
+  try {
+    await tgCall(env, 'sendAudio', {
+      chat_id: Number(uid),
+      audio: track.fileId,
+      caption: captionLines.join('\n'),
+      parse_mode: 'HTML',
+      ...(inlineRows.length > 0 ? { reply_markup: { inline_keyboard: inlineRows } } : {}),
+    });
+    return {
+      ok: true,
+      delivered: true,
+      track: {
+        id: track.id,
+        title: track.title,
+        performer: track.performer,
+        sourceUrl: track.sourceUrl,
+      },
+    };
+  } catch (err) {
+    if (
+      Number(err?.code) === 403 ||
+      /bot can't initiate|chat not found|forbidden|blocked by the user/i.test(String(err?.message))
+    ) {
+      const botUsername = await resolveBotUsername(env, cfg);
+      return {
+        ok: true,
+        delivered: false,
+        needsDeepLink: true,
+        deepLink: botUsername ? `https://t.me/${botUsername}?start=song_${track.id}` : '',
+        sourceUrl: track.sourceUrl || '',
+      };
+    }
+    return {
+      ok: false,
+      status: 502,
+      sendFailed: true,
+      sourceUrl: track.sourceUrl || '',
+      error: track.sourceUrl
+        ? '音频直发失败，可直接前往频道原帖收听'
+        : '音频发送失败，可稍后重试或提醒站长重新转发该曲目',
+    };
+  }
 }

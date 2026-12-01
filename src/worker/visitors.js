@@ -6,22 +6,146 @@
 //   verified:<uid> -> "trusted" | "turnstile:v1" | "quiz:v1"
 //   history:<uid>  -> JSON { photos: [], links: [], pmMessageIds: [] }
 
+import { purgeBlockedUserRecords } from './antispam.js';
 import { resolveSupergroupId, safeGetJSON, safePutJSON } from './config.js';
+import { HISTORY_CACHE_TTL_SECONDS, getStore } from './store/index.js';
+
+export { HISTORY_CACHE_TTL_SECONDS };
 
 const VISITOR_INDEX_KEY = 'visitors:index';
 const VISITOR_MIGRATED_KEY = 'visitors:migrated';
 const VISITOR_BANNED_MIGRATED_KEY = 'visitors:banned_migrated';
 const VISITOR_SUMMARY_CACHE_KEY = 'cache:visitor_summary';
 const VISITOR_SUMMARY_TTL_MS = 10 * 60 * 1000;
-const MAX_PHOTOS = 150;
-const MAX_LINKS = 200;
-const MAX_PM_IDS = 200;
-const MAX_MESSAGES = 60;
+export const PENDING_REVIEW_MAX = 10;
+export const PENDING_REVIEW_TTL_MS = 7 * 86400 * 1000;
+
+export function filterFreshPendingReview(list, nowMs = Date.now()) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const cutoff = nowMs - PENDING_REVIEW_TTL_MS;
+  return list.filter((item) => {
+    if (!item || !Number(item.pmMessageId)) return false;
+    const ts = typeof item.at === 'number' ? item.at : Date.parse(item.at || '');
+    if (!Number.isFinite(ts)) return true;
+    return ts >= cutoff;
+  });
+}
+
+export const SOURCE_PARAM_RE = /^[a-z0-9_]{1,24}$/;
+export const PENDING_SOURCE_TTL_SECONDS = 7 * 86400;
+export const BUILTIN_SOURCE_LABELS = {
+  poster: '分享海报',
+  link: '名片链接',
+  site: '个人小站',
+  channel: '频道',
+};
+
+/**
+ * Normalizes a visitor attribution channel name (`src_site` or `site` -> `site`).
+ * Strictly accepts lowercase ASCII letters, digits, and underscores (1–24 chars).
+ */
+export function normalizeSourceParam(raw) {
+  if (typeof raw !== 'string') return '';
+  const stripped = raw.startsWith('src_') ? raw.slice(4) : raw;
+  return SOURCE_PARAM_RE.test(stripped) ? stripped : '';
+}
+
+export function formatSourceLabel(source) {
+  const raw = String(source || '').trim();
+  if (!raw) return '未知';
+  const stripped = raw.startsWith('src_') ? raw.slice(4) : raw;
+  if (!stripped) return '未知';
+  return BUILTIN_SOURCE_LABELS[stripped] || stripped;
+}
+
+/**
+ * Appends a source attribution parameter to a bot/app/web link without clobbering existing query params.
+ *   kind === 'bot' -> ?start=src_<x>
+ *   kind === 'app' -> ?startapp=src_<x>
+ *   kind === 'web' -> ?src=<x>
+ */
+export function buildSourceLink(base, source, kind = 'web') {
+  const cleanBase = String(base || '').trim();
+  if (!cleanBase) return '';
+  const normalized = normalizeSourceParam(source);
+  if (!normalized) return cleanBase;
+  const hashIdx = cleanBase.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? cleanBase.slice(0, hashIdx) : cleanBase;
+  const hashPart = hashIdx >= 0 ? cleanBase.slice(hashIdx) : '';
+  const sep = beforeHash.includes('?') ? '&' : '?';
+  if (kind === 'bot') {
+    return `${beforeHash}${sep}start=src_${normalized}${hashPart}`;
+  }
+  if (kind === 'app') {
+    return `${beforeHash}${sep}startapp=src_${normalized}${hashPart}`;
+  }
+  return `${beforeHash}${sep}src=${normalized}${hashPart}`;
+}
+
+/**
+ * Records a visitor's first attribution channel in `src:{uid}` (7d TTL).
+ * Strictly first-touch: if `src:{uid}` or `user:{uid}.source` already exists, does nothing (0 KV writes).
+ */
+export async function rememberPendingSource(env, userId, rawSource) {
+  if (!env?.TOPIC_MAP) return false;
+  const uid = String(userId || '').trim();
+  if (!/^\d+$/.test(uid)) return false;
+  const source = normalizeSourceParam(rawSource);
+  if (!source) return false;
+
+  const pendingKey = `src:${uid}`;
+  const [existingPending, existingUser] = await Promise.all([
+    env.TOPIC_MAP.get(pendingKey),
+    getStore(env).getVisitor(uid),
+  ]);
+  if (existingPending || existingUser?.source) {
+    return false;
+  }
+
+  await env.TOPIC_MAP.put(pendingKey, source, { expirationTtl: PENDING_SOURCE_TTL_SECONDS });
+  return true;
+}
+
+/**
+ * Computes channel breakdown on the fly from visitor items without any KV writes.
+ * Unknown/legacy visitors without `source` are grouped into `未知` at the end.
+ */
+export function computeSourceStats(visitors = []) {
+  const counts = new Map();
+  let unknownCount = 0;
+
+  for (const v of Array.isArray(visitors) ? visitors : []) {
+    const src = normalizeSourceParam(v?.source || '');
+    if (!src) {
+      unknownCount += 1;
+    } else {
+      counts.set(src, (counts.get(src) || 0) + 1);
+    }
+  }
+
+  const rows = Array.from(counts.entries())
+    .map(([source, count]) => ({
+      source,
+      label: formatSourceLabel(source),
+      count,
+    }))
+    .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.source.localeCompare(b.source)));
+
+  if (unknownCount > 0) {
+    rows.push({ source: '', label: '未知', count: unknownCount });
+  }
+  return rows;
+}
 
 export async function invalidateVisitorSummaryCache(env) {
-  if (!env?.TOPIC_MAP) return;
   try {
-    await env.TOPIC_MAP.delete(VISITOR_SUMMARY_CACHE_KEY);
+    if (env?.DB) {
+      await getStore(env).invalidateVisitorOverviewCache();
+      return;
+    }
+    if (env?.TOPIC_MAP) {
+      await env.TOPIC_MAP.delete(VISITOR_SUMMARY_CACHE_KEY);
+    }
   } catch {
     // Ignore cache invalidation errors
   }
@@ -100,10 +224,11 @@ export function extractPhotoFromMessage(msg = {}) {
 }
 
 export async function upsertVisitorProfile(env, tgUser, extra = {}) {
-  if (!env.TOPIC_MAP || !tgUser?.id) return null;
+  if ((!env?.TOPIC_MAP && !env?.DB) || !tgUser?.id) return null;
   const uid = String(tgUser.id);
-  const key = `user:${uid}`;
-  const existing = (await safeGetJSON(env.TOPIC_MAP, key, {})) || {};
+  const store = getStore(env);
+  const storedExisting = await store.getVisitor(uid);
+  const existing = storedExisting || {};
   const now = new Date().toISOString();
 
   const existingTotal = Number(existing.msg_count) || 0;
@@ -112,6 +237,19 @@ export async function upsertVisitorProfile(env, tgUser, extra = {}) {
   const existingAdmin = Number(existing.admin_msg_count) || 0;
 
   const incVisitor = extra.incrementMsg ? 1 : 0;
+  let resolvedSource = existing.source || '';
+  let resolvedSourceAt = existing.source_at || null;
+  let consumedPendingKey = '';
+  if (!resolvedSource && env?.TOPIC_MAP) {
+    const rawPending = await env.TOPIC_MAP.get(`src:${uid}`);
+    const pendingSource = normalizeSourceParam(rawPending || '');
+    if (pendingSource) {
+      resolvedSource = pendingSource;
+      resolvedSourceAt = now;
+      consumedPendingKey = `src:${uid}`;
+    }
+  }
+
   const updated = {
     ...existing,
     userId: uid,
@@ -127,15 +265,118 @@ export async function upsertVisitorProfile(env, tgUser, extra = {}) {
     photo_count: Number(existing.photo_count) || 0,
     link_count: Number(existing.link_count) || 0,
     last_preview: extra.lastPreview !== undefined ? String(extra.lastPreview).slice(0, 120) : existing.last_preview || '',
+    last_sender: extra.lastSender !== undefined ? String(extra.lastSender) : existing.last_sender || '',
     note: existing.note || '',
+    ...(resolvedSource ? { source: resolvedSource, source_at: resolvedSourceAt || now } : {}),
     ...(extra.threadId !== undefined ? { thread_id: extra.threadId } : {}),
     ...(extra.closed !== undefined ? { closed: extra.closed } : {}),
   };
 
-  await safePutJSON(env.TOPIC_MAP, key, updated);
-  await addToVisitorIndex(env, uid);
-  await invalidateVisitorSummaryCache(env);
+  await store.putVisitor(uid, updated);
+  if (consumedPendingKey && env?.TOPIC_MAP) {
+    await env.TOPIC_MAP.delete(consumedPendingKey).catch(() => {});
+  }
+  if (store.mode === 'kv') {
+    await addToVisitorIndex(env, uid);
+  }
+  // Only invalidate overview cache when overview stats/sourceStats could actually change
+  // (brand-new visitor, closed toggle, or first-touch source attribution) so active chats stay cache-warm.
+  const overviewStatsChanged =
+    !storedExisting ||
+    (extra.closed !== undefined && Boolean(extra.closed) !== Boolean(storedExisting.closed)) ||
+    Boolean(resolvedSource && resolvedSource !== storedExisting.source);
+  if (overviewStatsChanged) {
+    await invalidateVisitorSummaryCache(env);
+  }
   return updated;
+}
+
+/**
+ * Appends a held probation message onto the visitor profile's `pendingReview` (max 10, 7-day retention).
+ */
+export async function addPendingReviewMessage(env, tgUser, entry) {
+  if ((!env?.TOPIC_MAP && !env?.DB) || !tgUser?.id || !entry?.pmMessageId) return null;
+  const uid = String(tgUser.id);
+  const store = getStore(env);
+  const existing = (await store.getVisitor(uid)) || {};
+  const nowMs = typeof entry.at === 'number' ? entry.at : Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  let resolvedSource = existing.source || '';
+  let resolvedSourceAt = existing.source_at || null;
+  let consumedPendingKey = '';
+  if (!resolvedSource && env?.TOPIC_MAP) {
+    const rawPending = await env.TOPIC_MAP.get(`src:${uid}`);
+    const pendingSource = normalizeSourceParam(rawPending || '');
+    if (pendingSource) {
+      resolvedSource = pendingSource;
+      resolvedSourceAt = nowIso;
+      consumedPendingKey = `src:${uid}`;
+    }
+  }
+
+  const freshList = filterFreshPendingReview(existing.pendingReview, nowMs);
+  const pmId = Number(entry.pmMessageId);
+  const nextItem = {
+    pmMessageId: pmId,
+    chatId: Number(entry.chatId || tgUser.id),
+    preview: String(entry.preview || '').slice(0, 300),
+    reasons: Array.isArray(entry.reasons) ? entry.reasons.map(String).filter(Boolean) : [],
+    at: nowMs,
+  };
+  const deduped = freshList.filter((item) => Number(item.pmMessageId) !== pmId);
+  deduped.push(nextItem);
+  const nextPending = deduped.slice(-PENDING_REVIEW_MAX);
+
+  const existingTotal = Number(existing.msg_count) || 0;
+  const existingVisitor =
+    existing.visitor_msg_count !== undefined ? Number(existing.visitor_msg_count) || 0 : existingTotal;
+  const existingAdmin = Number(existing.admin_msg_count) || 0;
+
+  const updated = {
+    ...existing,
+    userId: uid,
+    first_name: tgUser.first_name ?? existing.first_name ?? '',
+    last_name: tgUser.last_name ?? existing.last_name ?? '',
+    username: tgUser.username ?? existing.username ?? '',
+    language_code: tgUser.language_code ?? existing.language_code ?? '',
+    first_seen_at: existing.first_seen_at || nowIso,
+    last_seen_at: nowIso,
+    msg_count: existingTotal,
+    visitor_msg_count: existingVisitor,
+    admin_msg_count: existingAdmin,
+    photo_count: Number(existing.photo_count) || 0,
+    link_count: Number(existing.link_count) || 0,
+    last_preview: existing.last_preview || '',
+    last_sender: existing.last_sender || '',
+    note: existing.note || '',
+    ...(resolvedSource ? { source: resolvedSource, source_at: resolvedSourceAt || nowIso } : {}),
+    pendingReview: nextPending,
+  };
+
+  await store.putVisitor(uid, updated);
+  if (consumedPendingKey && env?.TOPIC_MAP) {
+    await env.TOPIC_MAP.delete(consumedPendingKey).catch(() => {});
+  }
+  if (store.mode === 'kv') {
+    await addToVisitorIndex(env, uid);
+  }
+  await invalidateVisitorSummaryCache(env);
+  return { record: updated, pendingReview: nextPending };
+}
+
+export async function clearPendingReviewMessages(env, userId) {
+  const uid = String(userId || '').trim();
+  if ((!env?.TOPIC_MAP && !env?.DB) || !/^\d+$/.test(uid)) return null;
+  const store = getStore(env);
+  const rec = await store.getVisitor(uid);
+  if (!rec) return null;
+  if (rec.pendingReview !== undefined) {
+    delete rec.pendingReview;
+    await store.putVisitor(uid, rec);
+    await invalidateVisitorSummaryCache(env);
+  }
+  return rec;
 }
 
 /**
@@ -144,68 +385,53 @@ export async function upsertVisitorProfile(env, tgUser, extra = {}) {
  */
 export async function recordVisitorExchange(env, userId, msg, options = {}) {
   const uid = String(userId || '');
-  if (!env.TOPIC_MAP || !/^\d+$/.test(uid)) return null;
+  if ((!env?.TOPIC_MAP && !env?.DB) || !/^\d+$/.test(uid)) return null;
 
   const {
     sender = 'visitor', // 'visitor' | 'admin'
     pmMessageId = null,
+    topicMsgId = undefined,
+    dmMsgId = null,
+    dmCopyId = null,
+    // Real message ID of the visitor's copied message inside its forum topic (+ that topic's ID),
+    // used to quote the visitor when mirroring panel replies. Kept separate from `topicMsgId`,
+    // which older visitor entries filled with the visitor's private-chat message ID.
+    topicCopyId = null,
+    topicThreadId = null,
+    // Group the topic message IDs (`topicMsgId` / `topicCopyId`) belong to. Forum message IDs are
+    // per chat, so reaction sync only trusts them while the same group is still bound.
+    topicChatId = null,
     incrementCount = true,
     preview = '',
   } = options;
 
-  const nowIso = new Date().toISOString();
   const nowMs = Date.now();
-  const historyKey = `history:${uid}`;
-  const history = (await safeGetJSON(env.TOPIC_MAP, historyKey, null)) || {
-    photos: [],
-    links: [],
-    pmMessageIds: [],
-    messages: [],
-  };
-  if (!Array.isArray(history.messages)) history.messages = [];
+  const nowIso = new Date(nowMs).toISOString();
 
   const photo = extractPhotoFromMessage(msg);
-  if (photo) {
-    history.photos.unshift({
-      id: `p_${nowMs}_${Math.floor(Math.random() * 10000)}`,
-      fileId: photo.fileId,
-      thumbFileId: photo.thumbFileId,
-      caption: photo.caption,
-      sender,
-      at: nowIso,
-    });
-    history.photos = history.photos.slice(0, MAX_PHOTOS);
-  }
-
   const urls = extractLinksFromMessage(msg);
-  const snippet = String(msg.text || msg.caption || '').trim().slice(0, 90);
-  if (urls.length > 0) {
-    for (const url of urls) {
-      history.links.unshift({
-        id: `l_${nowMs}_${Math.floor(Math.random() * 10000)}`,
-        url,
-        snippet,
-        sender,
-        at: nowIso,
-      });
-    }
-    history.links = history.links.slice(0, MAX_LINKS);
-  }
+  const snippet = String(msg?.text || msg?.caption || '').trim().slice(0, 90);
 
   const numericPmId = pmMessageId && Number.isFinite(Number(pmMessageId)) ? Number(pmMessageId) : null;
-  const numericTopicId = msg?.message_id && Number.isFinite(Number(msg.message_id)) ? Number(msg.message_id) : null;
-
-  if (numericPmId) {
-    history.pmMessageIds.unshift({
-      id: numericPmId,
-      topicMsgId: numericTopicId,
-      sender,
-      at: nowMs,
-    });
-    history.pmMessageIds = history.pmMessageIds.slice(0, MAX_PM_IDS);
-  }
+  const rawTopicId = topicMsgId !== undefined ? topicMsgId : msg?.message_id;
+  const numericTopicId = rawTopicId && Number.isFinite(Number(rawTopicId)) ? Number(rawTopicId) : null;
+  const numericDmId = dmMsgId && Number.isFinite(Number(dmMsgId)) ? Number(dmMsgId) : null;
+  const cleanTopicChatId = String(topicChatId ?? '').trim();
+  const validTopicChatId = /^-?\d+$/.test(cleanTopicChatId) ? cleanTopicChatId : null;
+  const numericDmCopyId = Number(dmCopyId);
+  const validDmCopyId = Number.isInteger(numericDmCopyId) && numericDmCopyId > 0 ? numericDmCopyId : null;
+  const numericCopyId = Number(topicCopyId);
+  const numericThreadId = Number(topicThreadId);
+  const hasTopicCopy =
+    Number.isInteger(numericCopyId) && numericCopyId > 0 && Number.isInteger(numericThreadId) && numericThreadId > 0;
 
   const rawMsgText = String(msg?.text || msg?.caption || '').trim();
+  const stickerInfo = msg?.sticker?.file_id
+    ? {
+        fileId: String(msg.sticker.file_id),
+        format: msg.sticker.is_animated ? 'tgs' : msg.sticker.is_video ? 'webm' : 'webp',
+      }
+    : null;
   const mediaTag = !photo
     ? msg?.video
       ? '[视频]'
@@ -218,30 +444,31 @@ export async function recordVisitorExchange(env, userId, msg, options = {}) {
             : ''
     : '';
 
-  let addedMessage = null;
-  if (rawMsgText || photo || mediaTag) {
-    addedMessage = {
-      id: `m_${nowMs}_${Math.floor(Math.random() * 10000)}`,
+  const store = getStore(env);
+  const [storedExchange, storedRec] = await Promise.all([
+    store.appendExchange(uid, {
       sender,
+      nowMs,
+      nowIso,
       text: rawMsgText.slice(0, 1500),
+      snippet,
       mediaTag,
-      photoFileId: photo?.fileId || '',
-      thumbFileId: photo?.thumbFileId || '',
+      photo,
+      urls,
+      stickerInfo,
       pmMessageId: numericPmId,
       topicMsgId: numericTopicId,
-      at: nowIso,
-    };
-    history.messages.push(addedMessage);
-    if (history.messages.length > MAX_MESSAGES) {
-      history.messages = history.messages.slice(-MAX_MESSAGES);
-    }
-  }
+      dmMsgId: numericDmId,
+      dmCopyId: validDmCopyId,
+      topicCopyId: hasTopicCopy ? numericCopyId : null,
+      topicThreadId: hasTopicCopy ? numericThreadId : null,
+      topicChatId: validTopicChatId,
+    }),
+    store.getVisitor(uid),
+  ]);
 
-  await safePutJSON(env.TOPIC_MAP, historyKey, history);
-
-  // Sync summary counters onto user:<uid>
-  const userKey = `user:${uid}`;
-  const rec = (await safeGetJSON(env.TOPIC_MAP, userKey, { userId: uid })) || { userId: uid };
+  // Sync summary counters onto visitor profile (D1 `visitors` table in D1 mode, `user:<uid>` in KV mode)
+  const rec = storedRec || { userId: uid };
   const prevTotal = Number(rec.msg_count) || 0;
   const prevVisitor = rec.visitor_msg_count !== undefined ? Number(rec.visitor_msg_count) || 0 : prevTotal;
   const prevAdmin = Number(rec.admin_msg_count) || 0;
@@ -261,43 +488,161 @@ export async function recordVisitorExchange(env, userId, msg, options = {}) {
     rec.msg_count = Math.max(prevTotal, prevVisitor + prevAdmin);
   }
 
-  rec.photo_count = history.photos.length;
-  rec.link_count = history.links.length;
+  rec.photo_count = storedExchange.photoCount;
+  rec.link_count = storedExchange.linkCount;
   rec.last_seen_at = nowIso;
+  const prevLastSender = rec.last_sender || '';
+  const nextLastSender = sender === 'admin' ? 'admin' : 'visitor';
+  rec.last_sender = nextLastSender;
   if (preview) {
     rec.last_preview = sender === 'admin' ? `我：${preview}`.slice(0, 120) : preview.slice(0, 120);
   }
 
-  await safePutJSON(env.TOPIC_MAP, userKey, rec);
-  await addToVisitorIndex(env, uid);
-  await invalidateVisitorSummaryCache(env);
+  // Keep the 10-minute overview cache warm on repeat messages from the same side;
+  // invalidate only when a brand-new visitor arrives or `last_sender` flips (`awaitingReply` changes).
+  const shouldInvalidateOverview = !storedRec || prevLastSender !== nextLastSender;
+  if (store.mode === 'kv') {
+    await Promise.all([
+      store.putVisitor(uid, rec),
+      addToVisitorIndex(env, uid),
+      ...(shouldInvalidateOverview ? [invalidateVisitorSummaryCache(env)] : []),
+    ]);
+  } else {
+    await Promise.all([
+      store.putVisitor(uid, rec),
+      ...(shouldInvalidateOverview ? [invalidateVisitorSummaryCache(env)] : []),
+    ]);
+  }
 
   return {
     photoAdded: Boolean(photo),
     linksAdded: urls.length,
-    photoCount: history.photos.length,
-    linkCount: history.links.length,
+    photoCount: storedExchange.photoCount,
+    linkCount: storedExchange.linkCount,
     totalCount: rec.msg_count,
-    message: addedMessage,
+    message: storedExchange.message,
   };
 }
 
-export async function getVisitorHistory(env, userId) {
+/**
+ * Returns the newest visitor message copied into forum topic `threadId` as
+ * `{ topicMsgId }`, or null. Only entries recorded with `topicCopyId` qualify, so older entries
+ * whose `topicMsgId` holds a private-chat ID are never used to quote.
+ */
+export async function findLatestVisitorTopicMessage(env, userId, threadId) {
   const uid = String(userId || '');
-  if (!env.TOPIC_MAP || !/^\d+$/.test(uid)) {
-    return { photos: [], links: [], pmMessageIds: [], messages: [] };
+  const tid = Number(threadId);
+  if ((!env?.TOPIC_MAP && !env?.DB) || !/^\d+$/.test(uid) || !Number.isInteger(tid) || tid <= 0) return null;
+  return getStore(env).findLatestVisitorTopicCopy(uid, tid);
+}
+
+/**
+ * Persists or clears a message reaction (`visitorReaction` or `ownerReaction`) on the matching
+ * visitor chat history message entry.
+ */
+export async function updateVisitorMessageReaction(env, userId, pmMessageId, role, reactionText = '') {
+  const uid = String(userId || '').trim();
+  const pmId = Number(pmMessageId);
+  if ((!env?.TOPIC_MAP && !env?.DB) || !/^\d+$/.test(uid) || !Number.isInteger(pmId) || pmId <= 0) return false;
+  return getStore(env).setReaction(uid, pmId, role, reactionText);
+}
+
+/**
+ * Attaches the topic mirror's message ID (and its group) to an already-archived panel reply, so
+ * recall can delete the topic copy and reactions can sync to it.
+ * Returns false when the entry no longer exists (it was recalled before the mirror landed).
+ */
+export async function attachTopicMirror(env, userId, pmMessageId, topicMsgId, topicChatId) {
+  const uid = String(userId || '');
+  const pmId = Number(pmMessageId);
+  const topicId = Number(topicMsgId);
+  if ((!env?.TOPIC_MAP && !env?.DB) || !/^\d+$/.test(uid) || !(pmId > 0) || !(topicId > 0)) return true;
+  return getStore(env).attachTopicMirror(uid, pmId, topicId, topicChatId);
+}
+
+export async function getVisitorHistory(env, userId, options = {}) {
+  const uid = String(userId || '');
+  if ((!env?.TOPIC_MAP && !env?.DB) || !/^\d+$/.test(uid)) {
+    return {
+      photos: [],
+      links: [],
+      pmMessageIds: [],
+      messages: [],
+      hasMore: false,
+      hasNewer: false,
+      oldestCursor: null,
+      newestCursor: null,
+    };
   }
-  const history = (await safeGetJSON(env.TOPIC_MAP, `history:${uid}`, null)) || {
-    photos: [],
-    links: [],
-    pmMessageIds: [],
-    messages: [],
-  };
+  return getStore(env).getHistory(uid, options);
+}
+
+/**
+ * Searches archived chat messages in D1 and enriches matched rows with lightweight visitor info.
+ * Never reads KV when D1 (`env.DB`) is not bound.
+ */
+export async function searchVisitorMessages(env, options = {}) {
+  const res = await getStore(env).searchMessages(options);
+  if (!res?.supported) {
+    return {
+      supported: false,
+      mode: res?.mode || 'kv',
+      items: [],
+      hasMore: false,
+      nextCursor: null,
+    };
+  }
+
+  const rawItems = Array.isArray(res.items) ? res.items : [];
+  if (rawItems.length === 0) {
+    return {
+      supported: true,
+      mode: 'd1',
+      items: [],
+      hasMore: Boolean(res.hasMore),
+      nextCursor: res.nextCursor || null,
+    };
+  }
+
+  const uniqueUids = Array.from(new Set(rawItems.map((it) => String(it.uid || '')).filter((u) => /^\d+$/.test(u))));
+  const visitorMap = new Map();
+  if ((env?.DB || env?.TOPIC_MAP) && uniqueUids.length > 0) {
+    const store = getStore(env);
+    const [recordsByUid, supergroupId] = await Promise.all([
+      store.getVisitorsByUids(uniqueUids),
+      resolveSupergroupId(env),
+    ]);
+    const details = await Promise.all(
+      uniqueUids.map((uid) => getVisitorDetail(env, uid, supergroupId, recordsByUid.get(uid) ?? null))
+    );
+    for (let i = 0; i < uniqueUids.length; i += 1) {
+      if (details[i]) {
+        visitorMap.set(uniqueUids[i], {
+          userId: details[i].userId,
+          displayName: details[i].displayName,
+          username: details[i].username || '',
+          status: details[i].status || 'pending',
+        });
+      }
+    }
+  }
+
+  const items = rawItems.map((it) => ({
+    ...it,
+    visitor: visitorMap.get(it.uid) || {
+      userId: it.uid,
+      displayName: `用户 ${it.uid}`,
+      username: '',
+      status: 'pending',
+    },
+  }));
+
   return {
-    photos: Array.isArray(history.photos) ? history.photos : [],
-    links: Array.isArray(history.links) ? history.links : [],
-    pmMessageIds: Array.isArray(history.pmMessageIds) ? history.pmMessageIds : [],
-    messages: Array.isArray(history.messages) ? history.messages : [],
+    supported: true,
+    mode: 'd1',
+    items,
+    hasMore: Boolean(res.hasMore),
+    nextCursor: res.nextCursor || null,
   };
 }
 
@@ -309,13 +654,13 @@ export async function getVisitorHistory(env, userId) {
  */
 export async function clearVisitorHistory(env, userId, mode = 'archive', tgCallFn = null) {
   const uid = String(userId || '');
-  if (!env.TOPIC_MAP || !/^\d+$/.test(uid)) {
+  if ((!env?.TOPIC_MAP && !env?.DB) || !/^\d+$/.test(uid)) {
     throw new Error('Invalid userId');
   }
 
-  const history = await getVisitorHistory(env, uid);
-  const userKey = `user:${uid}`;
-  const rec = (await safeGetJSON(env.TOPIC_MAP, userKey, { userId: uid })) || { userId: uid };
+  const store = getStore(env);
+  const [history, storedRec] = await Promise.all([store.getHistory(uid), store.getVisitor(uid)]);
+  const rec = storedRec || { userId: uid };
 
   let deletedTopic = false;
   let deletedPmCount = 0;
@@ -363,22 +708,28 @@ export async function clearVisitorHistory(env, userId, mode = 'archive', tgCallF
         // Topic may already be deleted
       }
       delete rec.thread_id;
-      await env.TOPIC_MAP.delete(`thread:${oldThreadId}`);
+      if (env?.TOPIC_MAP) {
+        await env.TOPIC_MAP.delete(`thread:${oldThreadId}`);
+      }
     }
   }
 
-  // Always clear KV history index & counters
-  await env.TOPIC_MAP.delete(`history:${uid}`);
+  // Clear message store (KV or D1) & reset profile counters
+  await store.clearHistory(uid, mode);
+  if (mode === 'full') {
+    await purgeBlockedUserRecords(env, uid).catch(() => {});
+  }
   rec.msg_count = 0;
   rec.visitor_msg_count = 0;
   rec.admin_msg_count = 0;
   rec.photo_count = 0;
   rec.link_count = 0;
   rec.last_preview = '';
-  await safePutJSON(env.TOPIC_MAP, userKey, rec);
+  rec.last_sender = '';
+  await store.putVisitor(uid, rec);
   await invalidateVisitorSummaryCache(env);
 
-  const visitor = await getVisitorDetail(env, uid);
+  const visitor = await getVisitorDetail(env, uid, null, rec);
   return { visitor, deletedTopic, deletedPmCount };
 }
 
@@ -391,14 +742,15 @@ async function addToVisitorIndex(env, uid) {
   await safePutJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, filtered.slice(0, 500));
 }
 
-export async function getVisitorDetail(env, userId, knownSupergroupId = null) {
+export async function getVisitorDetail(env, userId, knownSupergroupId = null, knownRecord = undefined) {
   const uid = String(userId);
-  if (!env.TOPIC_MAP) return null;
+  if (!env?.TOPIC_MAP && !env?.DB) return null;
 
+  const kv = env?.TOPIC_MAP || null;
   const [rec, bannedVal, verifiedVal, resolvedGroupId] = await Promise.all([
-    safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null),
-    env.TOPIC_MAP.get(`banned:${uid}`),
-    env.TOPIC_MAP.get(`verified:${uid}`),
+    knownRecord !== undefined ? Promise.resolve(knownRecord) : getStore(env).getVisitor(uid),
+    kv ? kv.get(`banned:${uid}`) : Promise.resolve(null),
+    kv ? kv.get(`verified:${uid}`) : Promise.resolve(null),
     knownSupergroupId !== null ? Promise.resolve(knownSupergroupId) : resolveSupergroupId(env),
   ]);
 
@@ -428,6 +780,11 @@ export async function getVisitorDetail(env, userId, knownSupergroupId = null) {
   const visitorMsgs =
     base.visitor_msg_count !== undefined ? Number(base.visitor_msg_count || 0) : totalMsgs;
   const adminMsgs = Number(base.admin_msg_count || 0);
+  const pendingReview = filterFreshPendingReview(base.pendingReview);
+  // Only count explicitly recorded `last_sender === 'visitor'` as awaiting reply so legacy pre-v2.1
+  // historical conversations never retroactively light up as false unread/awaiting badges on upgrade.
+  const previewText = String(base.last_preview || '');
+  const explicitLastSender = String(base.last_sender || '');
 
   return {
     userId: uid,
@@ -445,8 +802,14 @@ export async function getVisitorDetail(env, userId, knownSupergroupId = null) {
     admin_msg_count: adminMsgs,
     photo_count: Number(base.photo_count || 0),
     link_count: Number(base.link_count || 0),
-    last_preview: base.last_preview || '',
+    last_preview: previewText,
+    lastSender: explicitLastSender,
+    awaitingReply: explicitLastSender === 'visitor' && !isBanned && !isClosed,
     note: base.note || '',
+    source: base.source || '',
+    source_at: base.source_at || null,
+    pendingReview,
+    pendingReviewCount: pendingReview.length,
     isBanned,
     isTrusted,
     isVerified,
@@ -457,66 +820,83 @@ export async function getVisitorDetail(env, userId, knownSupergroupId = null) {
 
 export async function listVisitors(env, options = {}) {
   const { search = '', filter = 'all', limit = 60 } = options;
-  if (!env.TOPIC_MAP) {
-    return { stats: { total: 0, active: 0, trusted: 0, banned: 0, closed: 0 }, items: [] };
+  if (!env?.TOPIC_MAP && !env?.DB) {
+    return {
+      stats: { total: 0, active: 0, trusted: 0, banned: 0, closed: 0, pendingReview: 0, awaitingReply: 0, needsAttention: 0 },
+      sourceStats: [],
+      items: [],
+    };
   }
 
-  const [indexedRaw, migrated, bannedMigrated] = await Promise.all([
-    safeGetJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, []),
-    env.TOPIC_MAP.get(VISITOR_MIGRATED_KEY),
-    env.TOPIC_MAP.get(VISITOR_BANNED_MIGRATED_KEY),
-  ]);
-  const indexed = Array.isArray(indexedRaw) ? indexedRaw : [];
-  let idList = Array.from(new Set(indexed.map(String)));
-  const idSet = new Set(idList);
+  const store = getStore(env);
+  let details = [];
 
-  // Run one-time legacy `user:*` discovery only until migrated, avoiding recurring KV.list quota burn
-  if (!migrated && typeof env.TOPIC_MAP.list === 'function') {
-    try {
-      const listed = await env.TOPIC_MAP.list({ prefix: 'user:', limit: 200 });
-      let discovered = 0;
-      for (const k of listed.keys || []) {
-        const uid = k.name.slice(5);
-        if (/^\d+$/.test(uid) && !idSet.has(uid)) {
-          idSet.add(uid);
-          idList.push(uid);
-          discovered += 1;
+  if (store.mode === 'd1') {
+    const [rows, supergroupId] = await Promise.all([
+      store.listVisitorRecords({ limit: 120 }),
+      resolveSupergroupId(env),
+    ]);
+    details = (
+      await Promise.all(rows.map(({ uid, record }) => getVisitorDetail(env, uid, supergroupId, record)))
+    ).filter(Boolean);
+  } else {
+    const [indexedRaw, migrated, bannedMigrated] = await Promise.all([
+      safeGetJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, []),
+      env.TOPIC_MAP.get(VISITOR_MIGRATED_KEY),
+      env.TOPIC_MAP.get(VISITOR_BANNED_MIGRATED_KEY),
+    ]);
+    const indexed = Array.isArray(indexedRaw) ? indexedRaw : [];
+    let idList = Array.from(new Set(indexed.map(String)));
+    const idSet = new Set(idList);
+
+    // Run one-time legacy `user:*` discovery only until migrated, avoiding recurring KV.list quota burn
+    if (!migrated && typeof env.TOPIC_MAP.list === 'function') {
+      try {
+        const listed = await env.TOPIC_MAP.list({ prefix: 'user:', limit: 200 });
+        let discovered = 0;
+        for (const k of listed.keys || []) {
+          const uid = k.name.slice(5);
+          if (/^\d+$/.test(uid) && !idSet.has(uid)) {
+            idSet.add(uid);
+            idList.push(uid);
+            discovered += 1;
+          }
         }
-      }
-      if (discovered > 0) {
-        await safePutJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, idList.slice(0, 500));
-      }
-      await env.TOPIC_MAP.put(VISITOR_MIGRATED_KEY, '1');
-    } catch {
-      // Ignore list failure
-    }
-  }
-
-  // One-time orphan `banned:*` discovery so pre-v1.5.3 honeypot/CAS auto-bans appear in Admin -> Banned for 1-click unban
-  if (!bannedMigrated && typeof env.TOPIC_MAP.list === 'function') {
-    try {
-      const listedBanned = await env.TOPIC_MAP.list({ prefix: 'banned:', limit: 200 });
-      const prepended = [];
-      for (const k of listedBanned.keys || []) {
-        const uid = k.name.slice(7);
-        if (/^\d+$/.test(uid) && !idSet.has(uid)) {
-          idSet.add(uid);
-          prepended.push(uid);
+        if (discovered > 0) {
+          await safePutJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, idList.slice(0, 500));
         }
+        await env.TOPIC_MAP.put(VISITOR_MIGRATED_KEY, '1');
+      } catch {
+        // Ignore list failure
       }
-      if (prepended.length > 0) {
-        idList = [...prepended, ...idList].slice(0, 500);
-        await safePutJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, idList);
-      }
-      await env.TOPIC_MAP.put(VISITOR_BANNED_MIGRATED_KEY, '1');
-    } catch {
-      // Ignore list failure
     }
-  }
 
-  const allIds = idList.slice(0, 120);
-  const supergroupId = await resolveSupergroupId(env);
-  const details = (await Promise.all(allIds.map((uid) => getVisitorDetail(env, uid, supergroupId)))).filter(Boolean);
+    // One-time orphan `banned:*` discovery so pre-v1.5.3 honeypot/CAS auto-bans appear in Admin -> Banned for 1-click unban
+    if (!bannedMigrated && typeof env.TOPIC_MAP.list === 'function') {
+      try {
+        const listedBanned = await env.TOPIC_MAP.list({ prefix: 'banned:', limit: 200 });
+        const prepended = [];
+        for (const k of listedBanned.keys || []) {
+          const uid = k.name.slice(7);
+          if (/^\d+$/.test(uid) && !idSet.has(uid)) {
+            idSet.add(uid);
+            prepended.push(uid);
+          }
+        }
+        if (prepended.length > 0) {
+          idList = [...prepended, ...idList].slice(0, 500);
+          await safePutJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, idList);
+        }
+        await env.TOPIC_MAP.put(VISITOR_BANNED_MIGRATED_KEY, '1');
+      } catch {
+        // Ignore list failure
+      }
+    }
+
+    const allIds = idList.slice(0, 120);
+    const supergroupId = await resolveSupergroupId(env);
+    details = (await Promise.all(allIds.map((uid) => getVisitorDetail(env, uid, supergroupId)))).filter(Boolean);
+  }
 
   details.sort((a, b) => {
     const ta = a.last_seen_at ? Date.parse(a.last_seen_at) : 0;
@@ -530,26 +910,54 @@ export async function listVisitors(env, options = {}) {
     trusted: details.filter((v) => v.isTrusted && !v.isBanned).length,
     banned: details.filter((v) => v.isBanned).length,
     closed: details.filter((v) => v.isClosed && !v.isBanned).length,
+    pendingReview: details.filter((v) => !v.isBanned && (v.pendingReview?.length || 0) > 0).length,
+    awaitingReply: details.filter((v) => v.awaitingReply).length,
+    needsAttention: details.filter(
+      (v) => !v.isBanned && ((v.pendingReview?.length || 0) > 0 || v.awaitingReply)
+    ).length,
   };
+  const sourceStats = computeSourceStats(details);
 
-  // Opportunistically refresh single-key summary cache whenever full listing runs
+  // Cache overview in D1 `meta` (D1 mode, 0 KV writes/reads on warm open) or KV `cache:visitor_summary` (KV mode).
   if (!search && filter === 'all') {
-    await safePutJSON(
-      env.TOPIC_MAP,
-      VISITOR_SUMMARY_CACHE_KEY,
-      { stats, recent: details.slice(0, 5), cachedAt: Date.now() },
-      { expirationTtl: 600 }
-    ).catch(() => {});
+    if (store.mode === 'd1') {
+      const existingCache = await store.getVisitorOverviewCache(VISITOR_SUMMARY_TTL_MS).catch(() => null);
+      if (!existingCache) {
+        await store
+          .putVisitorOverviewCache({ stats, sourceStats, recent: details.slice(0, 5), cachedAt: Date.now() })
+          .catch(() => {});
+      }
+    } else {
+      const existingCache = await safeGetJSON(env.TOPIC_MAP, VISITOR_SUMMARY_CACHE_KEY, null);
+      const cacheFresh =
+        existingCache &&
+        existingCache.stats &&
+        typeof existingCache.stats.pendingReview === 'number' &&
+        typeof existingCache.stats.awaitingReply === 'number' &&
+        typeof existingCache.stats.needsAttention === 'number' &&
+        Array.isArray(existingCache.sourceStats) &&
+        Date.now() - Number(existingCache.cachedAt || 0) < VISITOR_SUMMARY_TTL_MS;
+      if (!cacheFresh) {
+        await safePutJSON(
+          env.TOPIC_MAP,
+          VISITOR_SUMMARY_CACHE_KEY,
+          { stats, sourceStats, recent: details.slice(0, 5), cachedAt: Date.now() },
+          { expirationTtl: 600 }
+        ).catch(() => {});
+      }
+    }
   }
 
   const q = String(search || '').trim().toLowerCase();
   const filtered = details.filter((v) => {
+    if (filter === 'awaiting' && !v.awaitingReply) return false;
+    if (filter === 'pending' && (v.isBanned || !(v.pendingReview?.length > 0))) return false;
     if (filter === 'banned' && !v.isBanned) return false;
     if (filter === 'trusted' && (!v.isTrusted || v.isBanned)) return false;
     if (filter === 'closed' && (!v.isClosed || v.isBanned)) return false;
     if (filter === 'active' && (v.isBanned || v.isClosed)) return false;
     if (q) {
-      const hay = `${v.displayName} ${v.username} ${v.userId} ${v.note} ${v.last_preview}`.toLowerCase();
+      const hay = `${v.displayName} ${v.username} ${v.userId} ${v.note} ${v.last_preview} ${v.source} ${formatSourceLabel(v.source)}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -557,6 +965,7 @@ export async function listVisitors(env, options = {}) {
 
   return {
     stats,
+    sourceStats,
     items: filtered.slice(0, limit),
   };
 }
@@ -566,20 +975,47 @@ export async function listVisitors(env, options = {}) {
  * Automatically invalidated whenever a visitor chats or admin moderates a visitor.
  */
 export async function getVisitorOverview(env) {
-  if (!env.TOPIC_MAP) {
-    return { stats: { total: 0, active: 0, trusted: 0, banned: 0, closed: 0 }, recent: [], cached: false };
-  }
-  const cached = await safeGetJSON(env.TOPIC_MAP, VISITOR_SUMMARY_CACHE_KEY, null);
-  if (cached && cached.stats && Date.now() - Number(cached.cachedAt || 0) < VISITOR_SUMMARY_TTL_MS) {
+  if (!env?.TOPIC_MAP && !env?.DB) {
     return {
-      stats: cached.stats,
-      recent: Array.isArray(cached.recent) ? cached.recent : [],
-      cached: true,
+      stats: { total: 0, active: 0, trusted: 0, banned: 0, closed: 0, pendingReview: 0, awaitingReply: 0, needsAttention: 0 },
+      sourceStats: [],
+      recent: [],
+      cached: false,
     };
+  }
+  const store = getStore(env);
+  if (store.mode === 'd1') {
+    const cached = await store.getVisitorOverviewCache(VISITOR_SUMMARY_TTL_MS).catch(() => null);
+    if (cached) {
+      return {
+        stats: cached.stats,
+        sourceStats: Array.isArray(cached.sourceStats) ? cached.sourceStats : [],
+        recent: Array.isArray(cached.recent) ? cached.recent : [],
+        cached: true,
+      };
+    }
+  } else {
+    const cached = await safeGetJSON(env.TOPIC_MAP, VISITOR_SUMMARY_CACHE_KEY, null);
+    if (
+      cached &&
+      cached.stats &&
+      typeof cached.stats.pendingReview === 'number' &&
+      typeof cached.stats.awaitingReply === 'number' &&
+      typeof cached.stats.needsAttention === 'number' &&
+      Date.now() - Number(cached.cachedAt || 0) < VISITOR_SUMMARY_TTL_MS
+    ) {
+      return {
+        stats: cached.stats,
+        sourceStats: Array.isArray(cached.sourceStats) ? cached.sourceStats : [],
+        recent: Array.isArray(cached.recent) ? cached.recent : [],
+        cached: true,
+      };
+    }
   }
   const listed = await listVisitors(env, { limit: 5 });
   return {
     stats: listed.stats,
+    sourceStats: listed.sourceStats,
     recent: listed.items,
     cached: false,
   };
@@ -587,101 +1023,208 @@ export async function getVisitorOverview(env) {
 
 export async function applyVisitorAction(env, userId, action, payload = {}) {
   const uid = String(userId);
-  if (!env.TOPIC_MAP || !/^\d+$/.test(uid)) {
+  if ((!env?.TOPIC_MAP && !env?.DB) || !/^\d+$/.test(uid)) {
     throw new Error('Invalid userId');
   }
 
-  const key = `user:${uid}`;
-  const rec = (await safeGetJSON(env.TOPIC_MAP, key, { userId: uid })) || { userId: uid };
+  const store = getStore(env);
+  const existingRec = await store.getVisitor(uid);
+  const rec = existingRec ? { ...existingRec } : { userId: uid };
+  let recordDirty = false;
 
   switch (action) {
-    case 'ban':
-      await env.TOPIC_MAP.put(`banned:${uid}`, '1');
+    case 'ban': {
+      if (env?.TOPIC_MAP) {
+        await env.TOPIC_MAP.put(`banned:${uid}`, '1');
+        await env.TOPIC_MAP.delete(`probation:${uid}`);
+        await env.TOPIC_MAP.delete(`rv_notify_cd:${uid}`);
+      }
       if (rec.casExempt) {
         delete rec.casExempt;
-        await safePutJSON(env.TOPIC_MAP, key, rec);
+        recordDirty = true;
+      }
+      if (rec.pendingReview !== undefined) {
+        delete rec.pendingReview;
+        recordDirty = true;
       }
       break;
+    }
     case 'unban':
-      await env.TOPIC_MAP.delete(`banned:${uid}`);
-      await env.TOPIC_MAP.delete(`verify_cool:${uid}`);
-      await env.TOPIC_MAP.delete(`verify_cool_hint:${uid}`);
+      if (env?.TOPIC_MAP) {
+        await env.TOPIC_MAP.delete(`banned:${uid}`);
+        await env.TOPIC_MAP.delete(`verify_cool:${uid}`);
+        await env.TOPIC_MAP.delete(`verify_cool_hint:${uid}`);
+      }
       rec.casExempt = true;
-      await safePutJSON(env.TOPIC_MAP, key, rec);
+      recordDirty = true;
       break;
     case 'trust':
-      await env.TOPIC_MAP.delete(`banned:${uid}`);
-      await env.TOPIC_MAP.delete(`verify_cool:${uid}`);
-      await env.TOPIC_MAP.delete(`verify_cool_hint:${uid}`);
-      await env.TOPIC_MAP.put(`verified:${uid}`, 'trusted');
-      await env.TOPIC_MAP.delete(`needs_verify:${uid}`);
+      if (env?.TOPIC_MAP) {
+        await env.TOPIC_MAP.delete(`banned:${uid}`);
+        await env.TOPIC_MAP.delete(`verify_cool:${uid}`);
+        await env.TOPIC_MAP.delete(`verify_cool_hint:${uid}`);
+        await env.TOPIC_MAP.delete(`probation:${uid}`);
+        await env.TOPIC_MAP.put(`verified:${uid}`, 'trusted');
+        await env.TOPIC_MAP.delete(`needs_verify:${uid}`);
+      }
       break;
     case 'reset':
-      await env.TOPIC_MAP.delete(`verified:${uid}`);
-      await env.TOPIC_MAP.delete(`verify_cool:${uid}`);
-      await env.TOPIC_MAP.delete(`verify_cool_hint:${uid}`);
-      await env.TOPIC_MAP.put(`needs_verify:${uid}`, '1', { expirationTtl: 600 });
+      if (env?.TOPIC_MAP) {
+        await env.TOPIC_MAP.delete(`verified:${uid}`);
+        await env.TOPIC_MAP.delete(`verify_cool:${uid}`);
+        await env.TOPIC_MAP.delete(`verify_cool_hint:${uid}`);
+        await env.TOPIC_MAP.delete(`probation:${uid}`);
+        await env.TOPIC_MAP.delete(`rv_notify_cd:${uid}`);
+        await env.TOPIC_MAP.put(`needs_verify:${uid}`, '1', { expirationTtl: 600 });
+      }
       break;
     case 'close':
       rec.closed = true;
-      await safePutJSON(env.TOPIC_MAP, key, rec);
+      recordDirty = true;
       break;
     case 'open':
       rec.closed = false;
-      await safePutJSON(env.TOPIC_MAP, key, rec);
+      recordDirty = true;
       break;
     case 'note':
       rec.note = String(payload.note || '').slice(0, 300);
-      await safePutJSON(env.TOPIC_MAP, key, rec);
+      recordDirty = true;
+      break;
+    case 'mark_read':
+      if (rec.last_sender === 'visitor') {
+        rec.last_sender = 'read';
+        recordDirty = true;
+      }
       break;
     default:
       throw new Error(`Unsupported action: ${action}`);
   }
 
-  await addToVisitorIndex(env, uid);
+  // No-op fast path for idempotent `mark_read` when already read/replied (0 writes, 0 cache churn)
+  if (action === 'mark_read' && !recordDirty) {
+    return await getVisitorDetail(env, uid, null, existingRec || null);
+  }
+
+  // In D1 mode, ensure visitors acted upon via ban/trust (e.g. direct ban/trust by UID) exist in
+  // `visitors` with a fresh `last_seen_at` so they surface immediately in `listVisitors` for 1-click unban.
+  const shouldCreateD1Stub = store.mode === 'd1' && !existingRec && (action === 'ban' || action === 'trust');
+  if (shouldCreateD1Stub && !rec.last_seen_at) {
+    rec.last_seen_at = new Date().toISOString();
+  }
+  if (recordDirty || shouldCreateD1Stub) {
+    await store.putVisitor(uid, rec);
+  }
+
+  if (store.mode === 'kv' && action !== 'mark_read') {
+    await addToVisitorIndex(env, uid);
+  }
   await invalidateVisitorSummaryCache(env);
-  return await getVisitorDetail(env, uid);
+  return await getVisitorDetail(env, uid, null, recordDirty || existingRec || shouldCreateD1Stub ? rec : null);
+}
+
+/**
+ * Lightweight helper to clear `awaitingReply` when the owner views chat messages or reacts with an emoji.
+ * Idempotent: performs zero writes when the visitor is not currently marked `last_sender === 'visitor'`.
+ */
+export async function markVisitorRead(env, userId) {
+  const uid = String(userId || '');
+  if ((!env?.TOPIC_MAP && !env?.DB) || !/^\d+$/.test(uid)) return false;
+  const store = getStore(env);
+  const existing = await store.getVisitor(uid);
+  if (!existing || existing.last_sender !== 'visitor') return false;
+  await store.putVisitor(uid, { ...existing, last_sender: 'read' });
+  await invalidateVisitorSummaryCache(env);
+  return true;
+}
+
+/**
+ * Clears `awaitingReply` across all currently awaiting visitors (batch "全部标为已读").
+ */
+export async function markAllVisitorsRead(env) {
+  if (!env?.TOPIC_MAP && !env?.DB) return { updatedCount: 0 };
+  const store = getStore(env);
+  let pairs = [];
+  if (store.mode === 'd1') {
+    const rows = await store.listVisitorRecords({ limit: 500 });
+    pairs = rows
+      .filter((r) => r?.uid && r?.record)
+      .map((r) => ({ uid: String(r.uid), rec: r.record }));
+  } else {
+    const indexedRaw = await safeGetJSON(env.TOPIC_MAP, VISITOR_INDEX_KEY, []);
+    const ids = Array.from(new Set((Array.isArray(indexedRaw) ? indexedRaw : []).map(String))).slice(0, 500);
+    const loaded = await Promise.all(
+      ids.map(async (uid) => ({ uid, rec: await store.getVisitor(uid) }))
+    );
+    pairs = loaded.filter((item) => item.rec);
+  }
+
+  const candidates = pairs.filter((item) => item.rec.last_sender === 'visitor' && !item.rec.closed);
+  if (candidates.length === 0) return { updatedCount: 0 };
+
+  // Exclude banned visitors so `updatedCount` matches the visible `awaitingReply` count exactly
+  const kv = env?.TOPIC_MAP || null;
+  const bannedFlags = kv
+    ? await Promise.all(candidates.map(({ uid }) => kv.get(`banned:${uid}`).catch(() => null)))
+    : candidates.map(() => null);
+  const awaiting = candidates.filter((_, idx) => bannedFlags[idx] !== '1');
+  if (awaiting.length === 0) return { updatedCount: 0 };
+
+  await Promise.all(
+    awaiting.map(({ uid, rec }) => store.putVisitor(uid, { ...rec, last_sender: 'read' }))
+  );
+  await invalidateVisitorSummaryCache(env);
+  return { updatedCount: awaiting.length };
 }
 
 /**
  * Recalls an admin reply sent to a visitor in private chat (either matching a replied-to topic message
  * or falling back to the most recent admin reply within 48 hours).
  */
+// Bots can delete their own private-chat messages for 48 hours.
+const RECALL_WINDOW_MS = 48 * 60 * 60 * 1000;
+
 export async function recallAdminVisitorMessage(
   env,
   userId,
   replyToTopicMsgId = null,
   tgCallFn = null,
-  explicitPmMessageId = null
+  explicitPmMessageId = null,
+  options = {}
 ) {
   const uid = String(userId || '');
-  if (!env.TOPIC_MAP || !/^\d+$/.test(uid) || typeof tgCallFn !== 'function') {
+  if ((!env?.TOPIC_MAP && !env?.DB) || !/^\d+$/.test(uid) || typeof tgCallFn !== 'function') {
     return { ok: false, error: '参数无效' };
   }
-  const historyKey = `history:${uid}`;
-  const history = (await safeGetJSON(env.TOPIC_MAP, historyKey, null)) || {
-    photos: [],
-    links: [],
-    pmMessageIds: [],
-    messages: [],
-  };
-  const list = Array.isArray(history.pmMessageIds) ? history.pmMessageIds : [];
-  const idx = explicitPmMessageId
-    ? list.findIndex((m) => Number(m?.id) === Number(explicitPmMessageId) && m?.sender !== 'visitor')
-    : replyToTopicMsgId
-      ? list.findIndex((m) => Number(m?.topicMsgId) === Number(replyToTopicMsgId) && m?.sender !== 'visitor')
-      : list.findIndex((m) => m?.sender === 'admin');
+  const store = getStore(env);
+  const hasDmTarget = Boolean(options && Object.prototype.hasOwnProperty.call(options, 'replyToDmMsgId'));
+  const target = await store.findAdminMessageForRecall(uid, {
+    explicitPmMessageId,
+    hasDmTarget,
+    replyToDmMsgId: hasDmTarget ? options.replyToDmMsgId : null,
+    replyToTopicMsgId,
+  });
 
-  if (idx === -1) {
+  if (!target) {
     return {
       ok: false,
-      error: replyToTopicMsgId
-        ? '未找到该条消息对应的私聊记录（仅支持撤回站长发出的近期消息）'
-        : '暂无可撤回的站长近期回复记录',
+      error:
+        replyToTopicMsgId || hasDmTarget
+          ? '未找到该条消息对应的私聊记录（仅支持撤回站长发出的近期消息）'
+          : '暂无可撤回的站长近期回复记录',
     };
   }
 
-  const target = list[idx];
+  // Telegram only lets bots delete their private-chat messages for 48h; fail fast instead of
+  // spending a round trip on a call that cannot succeed.
+  if (Number(target.at) > 0 && Date.now() - Number(target.at) > RECALL_WINDOW_MS) {
+    return { ok: false, error: '撤回失败：已超过 Telegram 48 小时撤回时限' };
+  }
+
+  // If recalled from Mini App (`explicitPmMessageId`) and a mirrored topic message exists, clean it up too.
+  // The group lookup runs alongside the visitor-side delete; the topic copy is only deleted once the
+  // visitor-side delete succeeded, so a failed recall never leaves the topic and the chat out of sync.
+  const mirrorInTopic = Boolean(explicitPmMessageId && target.topicMsgId);
+  const groupLookup = mirrorInTopic ? resolveSupergroupId(env).catch(() => '') : Promise.resolve('');
   try {
     await tgCallFn(env, 'deleteMessage', {
       chat_id: Number(uid),
@@ -691,54 +1234,27 @@ export async function recallAdminVisitorMessage(
     return { ok: false, error: `撤回失败（可能已超过 Telegram 48 小时撤回时限）：${err.message}` };
   }
 
-  // If recalled from Mini App (`explicitPmMessageId`) and a mirrored topic message exists, clean it up too
-  if (explicitPmMessageId && target.topicMsgId) {
-    const supergroupId = await resolveSupergroupId(env);
-    if (supergroupId) {
-      await tgCallFn(env, 'deleteMessage', {
-        chat_id: supergroupId,
-        message_id: Number(target.topicMsgId),
-      }).catch(() => {});
-    }
-  }
+  const supergroupId = await groupLookup;
+  const topicDelete =
+    mirrorInTopic && supergroupId
+      ? tgCallFn(env, 'deleteMessage', {
+          chat_id: supergroupId,
+          message_id: Number(target.topicMsgId),
+        }).catch(() => {})
+      : Promise.resolve();
 
-  // Re-read after the (slow) Telegram round-trips so messages archived concurrently by the webhook
-  // are not overwritten by the stale snapshot taken above.
-  const fresh = (await safeGetJSON(env.TOPIC_MAP, historyKey, null)) || history;
-  const targetId = Number(target.id);
-  const freshMessages = Array.isArray(fresh.messages) ? fresh.messages : [];
-  const recalledEntry = freshMessages.find(
-    (m) => Number(m?.pmMessageId) === targetId && m?.sender !== 'visitor'
-  );
+  // Remove the recalled message (and its photo/link archive entries) from the active store,
+  // while reading the visitor profile in parallel to update summary counts.
+  const [removeRes, storedRec] = await Promise.all([
+    store.removeAdminMessage(uid, Number(target.id)),
+    store.getVisitor(uid),
+    topicDelete,
+  ]);
 
-  fresh.pmMessageIds = (Array.isArray(fresh.pmMessageIds) ? fresh.pmMessageIds : []).filter(
-    (m) => !(Number(m?.id) === targetId && m?.sender !== 'visitor')
-  );
-  fresh.messages = freshMessages.filter((m) => !(Number(m?.pmMessageId) === targetId && m?.sender !== 'visitor'));
-
-  // Drop the recalled photo / links from the archive too, so the gallery doesn't keep serving
-  // signed URLs for content the visitor can no longer see.
-  if (recalledEntry) {
-    if (Array.isArray(fresh.photos) && recalledEntry.photoFileId) {
-      fresh.photos = fresh.photos.filter(
-        (p) => !(p?.sender === 'admin' && p?.fileId === recalledEntry.photoFileId && p?.at === recalledEntry.at)
-      );
-    }
-    if (Array.isArray(fresh.links)) {
-      fresh.links = fresh.links.filter((l) => !(l?.sender === 'admin' && l?.at === recalledEntry.at));
-    }
-  }
-  await safePutJSON(env.TOPIC_MAP, historyKey, fresh);
-
-  if (recalledEntry) {
-    const userKey = `user:${uid}`;
-    const rec = await safeGetJSON(env.TOPIC_MAP, userKey, null);
-    if (rec) {
-      rec.photo_count = Array.isArray(fresh.photos) ? fresh.photos.length : 0;
-      rec.link_count = Array.isArray(fresh.links) ? fresh.links.length : 0;
-      await safePutJSON(env.TOPIC_MAP, userKey, rec);
-      await invalidateVisitorSummaryCache(env);
-    }
+  if (removeRes.removed && storedRec) {
+    storedRec.photo_count = removeRes.photoCount;
+    storedRec.link_count = removeRes.linkCount;
+    await store.putVisitor(uid, storedRec);
   }
   return { ok: true, deletedPmMessageId: target.id };
 }
