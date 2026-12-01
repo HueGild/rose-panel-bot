@@ -20,6 +20,7 @@ id = "def5e50e7ca34a9097567cb3f611ad15"
 [[d1_databases]]
 binding = "DB"
 database_name = "rose-panel-bot"
+database_id = "aa2ca2de-5646-4209-a568-c5f6e95282a1"
 # database_id 不写，交给 Wrangler 自动创建或关联同名数据库
 
 # 可选环境变量（敏感信息请使用 wrangler secret put 或在 Cloudflare 后台作为 Secret 添加）：
