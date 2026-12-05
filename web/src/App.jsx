@@ -404,6 +404,8 @@ export default function App() {
     appearancePreview?.petGreeting ?? bootstrap?.config?.ui?.petGreeting
   );
   const activeWallpaper = appearancePreview?.wallpaper ?? bootstrap?.config?.ui?.wallpaper ?? null;
+  const activeBanner = appearancePreview?.banner ?? bootstrap?.config?.ui?.banner ?? null;
+  const activeComment = appearancePreview?.comment ?? bootstrap?.config?.ui?.comment ?? null;
   const [wallpaperSeed, setWallpaperSeed] = useState(
     () => `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
   );
@@ -1039,6 +1041,8 @@ export default function App() {
             onCheckin={handleCheckin}
             checkinLoading={checkinLoading}
             daylightPos={daylightPos}
+            bannerConfig={activeBanner}
+            commentConfig={activeComment}
             petConfig={petConfig}
             petMigration={petMigration}
             player={player}
@@ -1051,6 +1055,7 @@ export default function App() {
         {effectiveTab === 'sites' && (
           <SitesTab
             sites={bootstrap?.config?.sites || []}
+            quotaHint={bootstrap?.config?.quota || null}
             isAdmin={isAdmin}
             onOpenSettings={(sec) => setSettingsSection(sec)}
             onSitesUpdated={(updatedRes) =>
@@ -1161,6 +1166,7 @@ export default function App() {
           initialSection={settingsSection}
           adminConfig={bootstrap.adminConfig}
           botInfo={bootstrap.config?.bot}
+          ownerAvatarUrl={bootstrap.config?.profile?.avatarUrl || bootstrap.config?.bot?.avatarUrl || ''}
           shareUrl={bootstrap.config?.shareUrl}
           appVersion={bootstrap.appVersion}
           onPreviewAppearance={(next) =>
